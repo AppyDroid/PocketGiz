@@ -30,7 +30,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 ---
 
 > [!NOTE]
-> **PocketGiz** is an Android-first fork of [PocketHLE](https://github.com/j92580498-max/PocketHLE). It combines PocketHLE's high-level Windows CE / ARM emulation engine with a custom Android frontend, hardware bridges, homebrew ecosystem, and a standalone WebView **GTShell** launcher. Compatibility, performance, and input behavior vary by title and device.
+> **PocketGiz** is an Android-first fork of [PocketHLE](https://github.com/j92580498-max/PocketHLE). It combines PocketHLE's high-level Windows CE / ARM emulation engine with a custom Android frontend, hardware bridges, homebrew ecosystem, and a standalone WebView **GTShell** launcher. Compatibility, performance, and input behavior vary by title and device. Android focuses on Gizmondo Binaries only, Pce Titles may work, but not supported.
 
 > [!WARNING]
 > PocketGiz is developed for preservation, research, and educational purposes. It does not include copyrighted Microsoft system files, Gizmondo ROM/firmware dumps, or retail game assets. Use only legally obtained game copies and homebrew.
@@ -125,12 +125,13 @@ Because PocketGiz pairs binary game emulation with a reconstructed shell, differ
   * Built-in web browser (`browser.html`) and GPS utilities (`whereami.html`, `findnearest.html`).
 * **Homebrew Manager & HTML5 Launcher (`flash_disk/Homebrew/`):**
   * Supports importing `.zip` homebrew packages, managing installed titles via the on-device Homebrew Manager, and launching self-contained HTML5 titles (`<Title>/<Title>.html` + `.bmp` icon + `assets/`) registered in `homebrew.json`.
-* **Smart Adds Update & Media System:**
+* **Smart Adds Update & other Systems:**
   * Replaces the defunct Gizmondo ad network with an opt-in, Gist-compatible remote JSON feed system (`mySmartAdds/`) to deliver emulator update alerts, trailers, and homebrew highlights.
+  * Adds GPS & Web Services, This was never included on the retail Gizmondo's Instead there was a browser which didn't work, Reconstructed Where am i, Find nearest, and modern web browser.
 * **Game Patcher Utility & Compatibility Fixes:**
   * Companion **PocketGiz Patcher** tool (available on the [PocketGiz website](https://sites.google.com/view/pocketgiz/home)) alongside documented binary patches (`PATCH-NOTES.txt`, `patch-files.txt`) for retail save paths, hardware checks, and startup quirks.
 * **Android Launcher, Controls & Shaders (`com.appydroid.pocketgiz`):**
-  * Portrait game library with SD card tiles, cover artwork, rename support, and global/per-game settings.
+  * Portrait game library with card tiles, cover artwork, rename support, and global/per-game settings, fetches native preview.bmp files, sticker.png or executable image fallback.
   * Tunable on-screen D-pad (`TouchDpad.kt`), customizable button mappings (`ControlTuning.kt`, `InputBindings.kt`), full Gizmondo function keys, and external gamepad support.
   * OpenGL ES reconstruction and SMAA post-processing shaders (`assets/shaders/`) plus Android audio resampling (`AudioResampler.kt`).
 
@@ -138,7 +139,7 @@ Because PocketGiz pairs binary game emulation with a reconstructed shell, differ
 
 ### Android
 
-Prebuilt native `.so` libraries (`jniLibs/`) and release signing keystores are excluded from version control. See **[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md)** for full environment prerequisites (JDK 17, Rust 1.90+, Android SDK 35, and NDK r28c).
+Prebuilt native `.so` libraries (`jniLibs/`) and release signing keystores are excluded from version control. See **[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md)** for full environment prerequisites (JDK 17, Rust 1.90+, Android SDK 35, and NDK r28c) 16kb paging aligned for Google play policies.
 
 1. **Build the native Rust JNI libraries (`arm64-v8a` and `armeabi-v7a`):**
    ```bash
@@ -161,9 +162,12 @@ cargo build --release -p pocket-desktop --features unicorn
 ```
 
 ## Documentation
-
-* **[docs/GTSHELL-ARCHITECTURE.md](docs/GTSHELL-ARCHITECTURE.md)** — Technical architecture of the WebView GTShell, TAT skin parser, virtual flash disks, Homebrew format, and Smart Adds feed.
+* Docs to support the Parser.js xml reconstruction will be provided soon! 
 * **[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md)** — Step-by-step Android NDK, Rust, and Gradle build instructions.
+
+## About PocketGiz
+PocketGiz brings a streamlined, plug-and-play Gizmondo experience to Android. Built for casual users, its dual-interface design pairs an authentic retro shell with modern, easy-to-use native emulator settings.
+Designed from the ground up to avoid copyright and store-ban issues, PocketGiz contains no proprietary binaries or Microsoft executables. Instead, its near 1:1 GT Shell UI is a clean-room reconstruction built using reverse-engineered XML and TAT interface assets, archival YouTube footage, and native Android hardware hooks.
 
 ## Legal Notice & License
 
