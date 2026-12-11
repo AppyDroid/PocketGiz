@@ -1,0 +1,22 @@
+{
+  "games": [
+    {
+      "id": "Alien Rouge Squadron",
+      "display_name": "Alien Rouge Squadron",
+      "executable": "Alien Rouge Squadron.html",
+      "graphic": "Alien Rouge Squadron.bmp"
+    },
+    {
+      "id": "Punchy Face",
+      "display_name": "Punchy Face",
+      "executable": "Punchy Face.html",
+      "graphic": "Punchy Face.bmp"
+    },
+    {
+      "id": "Flippin the bird",
+      "display_name": "Flippin the bird",
+      "executable": "Flippin the bird.html",
+      "graphic": "Flippin the bird.bmp"
+    }
+  ]
+}

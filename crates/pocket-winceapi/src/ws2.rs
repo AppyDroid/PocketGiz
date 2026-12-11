@@ -1,545 +1,590 @@
-use pocket_kernel::winsock::{
-    SockAddrV4, SocketError, AF_INET, FIONBIO, FIONREAD, HOSTENT_SIZE, INADDR_BROADCAST,
-    MAX_DATAGRAM_BYTES, WSADATA_SIZE,
-};
-
-use crate::{CallCtx, DispatchOutcome, KernelError, WinCeDispatcher};
+//! CE Winsock startup, Bluetooth inquiry and RFCOMM socket operations.
+use crate::{CallCtx, WinCeDispatcher};
+mod sockets;
+use pocket_kernel::{DispatchOutcome, KernelError};
 
 const SOCKET_ERROR: u32 = u32::MAX;
-const WSAEFAULT: u32 = 10_014;
-const WSAHOST_NOT_FOUND: u32 = 11_001;
-const WSA_VERSION_2_2: u16 = 0x0202;
-const SOCKADDR_IN_SIZE: u32 = 16;
+const WSASYSNOTREADY: u32 = 10091;
+const WSANOTINITIALISED: u32 = 10093;
 
 pub fn register(dispatcher: &mut WinCeDispatcher) {
-    for dll in ["ws2.dll", "ws2_32.dll"] {
-        dispatcher.register_handler(dll, "WSAStartup", wsa_startup);
-        dispatcher.register_handler(dll, "WSACleanup", wsa_cleanup);
-        dispatcher.register_handler(dll, "WSAGetLastError", wsa_get_last_error);
-        dispatcher.register_handler(dll, "WSASetLastError", wsa_set_last_error);
-        dispatcher.register_handler(dll, "socket", socket);
-        dispatcher.register_handler(dll, "bind", bind);
-        dispatcher.register_handler(dll, "connect", connect);
-        dispatcher.register_handler(dll, "closesocket", close_socket);
-        dispatcher.register_handler(dll, "send", send);
-        dispatcher.register_handler(dll, "sendto", send_to);
-        dispatcher.register_handler(dll, "recv", recv);
-        dispatcher.register_handler(dll, "recvfrom", recv_from);
-        dispatcher.register_handler(dll, "setsockopt", set_socket_option);
-        dispatcher.register_handler(dll, "ioctlsocket", ioctlsocket);
-        dispatcher.register_handler(dll, "gethostname", get_hostname);
-        dispatcher.register_handler(dll, "gethostbyname", get_host_by_name);
-        dispatcher.register_handler(dll, "inet_addr", inet_addr);
-        dispatcher.register_handler(dll, "htons", htons);
-        dispatcher.register_handler(dll, "ntohl", ntohl);
+    sockets::register(dispatcher);
+    dispatcher.register_handler("ws2.dll", "WSAStartup", startup);
+    dispatcher.register_handler("ws2.dll", "WSACleanup", cleanup);
+    dispatcher.register_handler("ws2.dll", "WSAGetLastError", get_last_error);
+    dispatcher.register_handler("ws2.dll", "WSASetLastError", set_last_error);
+    dispatcher.register_handler("ws2.dll", "gethostname", hostname);
+    for name in ["WSALookupServiceBeginW", "WSALookupServiceBegin"] {
+        dispatcher.register_handler("ws2.dll", name, lookup_begin);
     }
-}
-
-fn wsa_startup(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let version = ctx.arg_u32(0)? as u16;
-    let output = ctx.arg_u32(1)?;
-    if output == 0 {
-        set_winsock_error(ctx, WSAEFAULT);
-        return Ok(DispatchOutcome::ReturnedR0(WSAEFAULT));
+    for name in ["WSALookupServiceNextW", "WSALookupServiceNext"] {
+        dispatcher.register_handler("ws2.dll", name, lookup_next);
     }
-    if let Err(error) = ctx.kernel.winsock.startup(version) {
-        set_winsock_error(ctx, error.code());
-        return Ok(DispatchOutcome::ReturnedR0(error.code()));
+    dispatcher.register_handler("ws2.dll", "WSALookupServiceEnd", lookup_end);
+}
+
+fn startup(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    if ctx.kernel.vfs.bluetooth.service.backend().is_err() {
+        return Ok(DispatchOutcome::ReturnedR0(WSASYSNOTREADY));
     }
-    if ctx.cpu.write_mem(output, &make_wsa_data(version)).is_err() {
-        let _ = ctx.kernel.winsock.cleanup();
-        set_winsock_error(ctx, WSAEFAULT);
-        return Ok(DispatchOutcome::ReturnedR0(WSAEFAULT));
+    let version = ctx.arg_u32(0)?;
+    let ptr = ctx.arg_u32(1)?;
+    if !matches!(version, 0x0101 | 0x0002 | 0x0102 | 0x0202) {
+        return Ok(DispatchOutcome::ReturnedR0(10092));
     }
-    set_winsock_error(ctx, 0);
-    log::debug!("WS2.dll!WSAStartup(0x{version:04x}) -> 0");
-    Ok(DispatchOutcome::ReturnedR0(0))
-}
-
-fn wsa_cleanup(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    Ok(match ctx.kernel.winsock.cleanup() {
-        Ok(()) => DispatchOutcome::ReturnedR0(0),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn wsa_get_last_error(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let thread = ctx.kernel.current_thread;
-    Ok(DispatchOutcome::ReturnedR0(
-        ctx.kernel.winsock.last_error_for_thread(thread),
-    ))
-}
-
-fn wsa_set_last_error(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let error = ctx.arg_u32(0)?;
-    set_winsock_error(ctx, error);
-    Ok(DispatchOutcome::ReturnedR0(0))
-}
-
-fn socket(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let family = ctx.arg_u32(0)?;
-    let kind = ctx.arg_u32(1)?;
-    let protocol = ctx.arg_u32(2)?;
-    Ok(
-        match ctx.kernel.winsock.create_socket(family, kind, protocol) {
-            Ok(handle) => DispatchOutcome::ReturnedR0(handle),
-            Err(error) => socket_error(ctx, error),
-        },
-    )
-}
-
-fn bind(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let address_pointer = ctx.arg_u32(1)?;
-    let address_length = ctx.arg_u32(2)?;
-    let address = match read_sockaddr(ctx, address_pointer, address_length) {
-        Ok(address) => address,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    Ok(match ctx.kernel.winsock.bind(handle, address) {
-        Ok(()) => DispatchOutcome::ReturnedR0(0),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn connect(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let address_pointer = ctx.arg_u32(1)?;
-    let address_length = ctx.arg_u32(2)?;
-    let address = match read_sockaddr(ctx, address_pointer, address_length) {
-        Ok(address) => address,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    Ok(match ctx.kernel.winsock.connect(handle, address) {
-        Ok(()) => DispatchOutcome::ReturnedR0(0),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn close_socket(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    Ok(match ctx.kernel.winsock.close(handle) {
-        Ok(()) => DispatchOutcome::ReturnedR0(0),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn send(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let buffer = ctx.arg_u32(1)?;
-    let length = ctx.arg_u32(2)? as i32;
-    if length < 0 || length as usize > MAX_DATAGRAM_BYTES {
-        return Ok(socket_error(ctx, SocketError::InvalidArgument));
-    }
-    let data = match read_guest_bytes(ctx, buffer, length as usize) {
-        Ok(data) => data,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    Ok(match ctx.kernel.winsock.send(handle, &data) {
-        Ok(sent) => DispatchOutcome::ReturnedR0(sent as u32),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn send_to(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let buffer = ctx.arg_u32(1)?;
-    let length = ctx.arg_u32(2)? as i32;
-    let destination_ptr = ctx.arg_u32(4)?;
-    let destination_len = ctx.arg_u32(5)?;
-    if length < 0 || length as usize > MAX_DATAGRAM_BYTES {
-        return Ok(socket_error(ctx, SocketError::InvalidArgument));
-    }
-    let data = match read_guest_bytes(ctx, buffer, length as usize) {
-        Ok(data) => data,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    let result = if destination_ptr == 0 && destination_len == 0 {
-        ctx.kernel.winsock.send(handle, &data)
-    } else {
-        let destination = match read_sockaddr(ctx, destination_ptr, destination_len) {
-            Ok(address) => address,
-            Err(error) => return Ok(socket_error(ctx, error)),
-        };
-        ctx.kernel.winsock.send_to(handle, &data, destination)
-    };
-    Ok(match result {
-        Ok(sent) => DispatchOutcome::ReturnedR0(sent as u32),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn recv(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let buffer = ctx.arg_u32(1)?;
-    let length = ctx.arg_u32(2)? as i32;
-    if length < 0 {
-        return Ok(socket_error(ctx, SocketError::InvalidArgument));
-    }
-    let packet = match ctx.kernel.winsock.receive(handle) {
-        Ok(packet) => packet,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    Ok(copy_received_packet(
-        ctx,
-        buffer,
-        length as usize,
-        packet.data,
-    ))
-}
-
-fn recv_from(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let buffer = ctx.arg_u32(1)?;
-    let length = ctx.arg_u32(2)? as i32;
-    let from = ctx.arg_u32(4)?;
-    let from_length_ptr = ctx.arg_u32(5)?;
-    if length < 0 {
-        return Ok(socket_error(ctx, SocketError::InvalidArgument));
-    }
-    let from_length = if from != 0 {
-        if from_length_ptr == 0 {
-            return Ok(socket_error(ctx, SocketError::Fault));
-        }
-        let length = match read_u32(ctx, from_length_ptr) {
-            Ok(length) => length,
-            Err(error) => return Ok(socket_error(ctx, error)),
-        };
-        if length < SOCKADDR_IN_SIZE {
-            return Ok(socket_error(ctx, SocketError::Fault));
-        }
-        Some(length)
-    } else {
-        None
-    };
-    let packet = match ctx.kernel.winsock.receive_from(handle) {
-        Ok(packet) => packet,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    if packet.data.len() > length as usize {
-        return Ok(socket_error(ctx, SocketError::MessageTooLarge));
-    }
-    let copied = packet.data.len();
-    if copied > 0 && (buffer == 0 || ctx.cpu.write_mem(buffer, &packet.data[..copied]).is_err()) {
-        return Ok(socket_error(ctx, SocketError::Fault));
-    }
-    if from != 0 {
-        let Some(from_length) = from_length else {
-            return Ok(socket_error(ctx, SocketError::Fault));
-        };
-        let address = write_sockaddr(packet.source);
-        if ctx.cpu.write_mem(from, &address).is_err()
-            || write_u32(ctx, from_length_ptr, from_length.min(SOCKADDR_IN_SIZE)).is_err()
-        {
-            return Ok(socket_error(ctx, SocketError::Fault));
-        }
-    }
-    Ok(DispatchOutcome::ReturnedR0(copied as u32))
-}
-
-fn set_socket_option(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let level = ctx.arg_u32(1)?;
-    let option = ctx.arg_u32(2)?;
-    let value_ptr = ctx.arg_u32(3)?;
-    let value_len = ctx.arg_u32(4)?;
-    if value_ptr == 0 || value_len < 4 {
-        return Ok(socket_error(ctx, SocketError::Fault));
-    }
-    let value = match read_u32(ctx, value_ptr) {
-        Ok(value) => value,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    Ok(
-        match ctx.kernel.winsock.set_option(handle, level, option, value) {
-            Ok(()) => DispatchOutcome::ReturnedR0(0),
-            Err(error) => socket_error(ctx, error),
-        },
-    )
-}
-
-fn ioctlsocket(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let handle = ctx.arg_u32(0)?;
-    let command = ctx.arg_u32(1)?;
-    let value_ptr = ctx.arg_u32(2)?;
-    let result = match command {
-        FIONBIO => {
-            if value_ptr == 0 {
-                Err(SocketError::Fault)
-            } else {
-                match read_u32(ctx, value_ptr) {
-                    Ok(value) => ctx.kernel.winsock.set_nonblocking(handle, value != 0),
-                    Err(error) => Err(error),
-                }
-            }
-        }
-        FIONREAD => match ctx.kernel.winsock.pending_bytes(handle) {
-            Ok(value) if value_ptr != 0 => write_u32(ctx, value_ptr, value),
-            Ok(_) => Err(SocketError::Fault),
-            Err(error) => Err(error),
-        },
-        _ => Err(SocketError::InvalidArgument),
-    };
-    Ok(match result {
-        Ok(()) => DispatchOutcome::ReturnedR0(0),
-        Err(error) => socket_error(ctx, error),
-    })
-}
-
-fn get_hostname(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let output = ctx.arg_u32(0)?;
-    let capacity = ctx.arg_u32(1)? as usize;
-    let mut hostname = ctx.kernel.winsock.hostname().as_bytes().to_vec();
-    hostname.push(0);
-    if output == 0 || capacity < hostname.len() {
-        return Ok(socket_error(ctx, SocketError::Fault));
-    }
-    if ctx.cpu.write_mem(output, &hostname).is_err() {
-        return Ok(socket_error(ctx, SocketError::Fault));
-    }
-    Ok(DispatchOutcome::ReturnedR0(0))
-}
-
-fn get_host_by_name(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let input = ctx.arg_u32(0)?;
-    let name = match read_guest_string(ctx, input, 256) {
-        Ok(name) => name,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    let address = match ctx.kernel.winsock.resolve_ipv4(&name) {
-        Ok(address) => address,
-        Err(SocketError::HostNotFound) => {
-            set_winsock_error(ctx, WSAHOST_NOT_FOUND);
-            return Ok(DispatchOutcome::ReturnedR0(0));
-        }
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    let buffer = match ctx.kernel.winsock.hostent_buffer(&mut ctx.kernel.heap) {
-        Ok(address) => address,
-        Err(error) => return Ok(socket_error(ctx, error)),
-    };
-    let data = make_hostent(buffer, address, &name);
-    if ctx.cpu.write_mem(buffer, &data).is_err() {
-        return Ok(socket_error(ctx, SocketError::Fault));
-    }
-    Ok(DispatchOutcome::ReturnedR0(buffer))
-}
-
-fn inet_addr(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let pointer = ctx.arg_u32(0)?;
-    let text = match read_guest_string(ctx, pointer, 64) {
-        Ok(text) => text,
-        Err(_) => return Ok(DispatchOutcome::ReturnedR0(INADDR_BROADCAST)),
-    };
-    let address = ctx
-        .kernel
-        .winsock
-        .resolve_ipv4(&text)
-        .unwrap_or(INADDR_BROADCAST);
-    Ok(DispatchOutcome::ReturnedR0(address))
-}
-
-fn htons(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    let value = ctx.arg_u32(0)? as u16;
-    Ok(DispatchOutcome::ReturnedR0(u32::from(value.swap_bytes())))
-}
-
-fn ntohl(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
-    Ok(DispatchOutcome::ReturnedR0(ctx.arg_u32(0)?.swap_bytes()))
-}
-
-fn read_sockaddr(
-    ctx: &mut CallCtx<'_>,
-    pointer: u32,
-    length: u32,
-) -> Result<SockAddrV4, SocketError> {
-    if pointer == 0 || length < SOCKADDR_IN_SIZE {
-        return Err(SocketError::Fault);
-    }
-    let bytes = ctx
-        .cpu
-        .read_mem(pointer, SOCKADDR_IN_SIZE)
-        .map_err(|_| SocketError::Fault)?;
-    let family = u16::from_le_bytes([bytes[0], bytes[1]]) as u32;
-    if family != AF_INET {
-        return Err(SocketError::AddressFamilyNotSupported);
-    }
-    Ok(SockAddrV4 {
-        port: u16::from_be_bytes([bytes[2], bytes[3]]),
-        address: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-    })
-}
-
-fn write_sockaddr(address: SockAddrV4) -> [u8; SOCKADDR_IN_SIZE as usize] {
-    let mut bytes = [0u8; SOCKADDR_IN_SIZE as usize];
-    bytes[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    bytes[2..4].copy_from_slice(&address.port.to_be_bytes());
-    bytes[4..8].copy_from_slice(&address.address.to_le_bytes());
-    bytes
-}
-
-fn read_guest_bytes(
-    ctx: &mut CallCtx<'_>,
-    pointer: u32,
-    length: usize,
-) -> Result<Vec<u8>, SocketError> {
-    if length == 0 {
-        return Ok(Vec::new());
-    }
-    if pointer == 0 {
-        return Err(SocketError::Fault);
-    }
-    ctx.cpu
-        .read_mem(pointer, length as u32)
-        .map_err(|_| SocketError::Fault)
-}
-
-fn read_guest_string(
-    ctx: &mut CallCtx<'_>,
-    pointer: u32,
-    max_length: usize,
-) -> Result<String, SocketError> {
-    if pointer == 0 {
-        return Err(SocketError::Fault);
-    }
-    let mut bytes = Vec::new();
-    for index in 0..max_length {
-        let address = pointer
-            .checked_add(index as u32)
-            .ok_or(SocketError::Fault)?;
-        let byte = ctx
+    if ptr == 0
+        || ctx
             .cpu
-            .read_mem(address, 1)
-            .map_err(|_| SocketError::Fault)?[0];
-        if byte == 0 {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        bytes.push(byte);
+            .check_guest_access(ptr, 400, pocket_cpu::Prot::WRITE)
+            .is_err()
+    {
+        return Ok(DispatchOutcome::ReturnedR0(10014));
     }
-    Err(SocketError::Fault)
+    if ctx.kernel.vfs.bluetooth.startups == u32::MAX {
+        return Ok(DispatchOutcome::ReturnedR0(10055));
+    }
+    let mut data = [0u8; 400];
+    data[..2].copy_from_slice(&(version as u16).to_le_bytes());
+    data[2..4].copy_from_slice(&0x0202u16.to_le_bytes());
+    let label = b"PocketHLE Bluetooth RFCOMM";
+    data[4..4 + label.len()].copy_from_slice(label);
+    ctx.cpu.write_mem(ptr, &data)?;
+    ctx.kernel.vfs.bluetooth.startups += 1;
+    Ok(DispatchOutcome::ReturnedR0(0))
 }
 
-fn read_u32(ctx: &mut CallCtx<'_>, pointer: u32) -> Result<u32, SocketError> {
-    let bytes = ctx
-        .cpu
-        .read_mem(pointer, 4)
-        .map_err(|_| SocketError::Fault)?;
-    Ok(u32::from_le_bytes(
-        bytes.try_into().map_err(|_| SocketError::Fault)?,
+fn cleanup(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        return not_initialized(ctx);
+    }
+    ctx.kernel.vfs.bluetooth.startups -= 1;
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        ctx.kernel.vfs.bluetooth.lookups.clear();
+        ctx.kernel.vfs.bluetooth.sockets.clear();
+        ctx.kernel.vfs.bluetooth.socket_deadlines.clear();
+    }
+    Ok(DispatchOutcome::ReturnedR0(0))
+}
+fn fail(ctx: &mut CallCtx<'_>, code: u32) -> Result<DispatchOutcome, KernelError> {
+    ctx.kernel
+        .winsock_last_errors
+        .insert(ctx.kernel.current_thread, code);
+    Ok(DispatchOutcome::ReturnedR0(SOCKET_ERROR))
+}
+fn hostname(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        return not_initialized(ctx);
+    }
+    let ptr = ctx.arg_u32(0)?;
+    let len = ctx.arg_u32(1)?;
+    let name = match ctx
+        .kernel
+        .vfs
+        .bluetooth
+        .service
+        .backend()
+        .and_then(|b| b.hostname())
+    {
+        Ok(n) => n,
+        Err(e) => return fail(ctx, e),
+    };
+    let mut bytes: Vec<u8> = name
+        .chars()
+        .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+        .collect();
+    bytes.push(0);
+    if ptr == 0
+        || len < bytes.len() as u32
+        || ctx
+            .cpu
+            .check_guest_access(ptr, bytes.len() as u32, pocket_cpu::Prot::WRITE)
+            .is_err()
+    {
+        return fail(ctx, 10014);
+    }
+    ctx.cpu.write_mem(ptr, &bytes)?;
+    Ok(DispatchOutcome::ReturnedR0(0))
+}
+fn lookup_begin(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        return not_initialized(ctx);
+    }
+    let query = ctx.arg_u32(0)?;
+    let flags = ctx.arg_u32(1)?;
+    let output = ctx.arg_u32(2)?;
+    if query == 0
+        || ctx
+            .cpu
+            .check_guest_access(query, 60, pocket_cpu::Prot::READ)
+            .is_err()
+        || output == 0
+        || ctx
+            .cpu
+            .check_guest_access(output, 4, pocket_cpu::Prot::WRITE)
+            .is_err()
+    {
+        return fail(ctx, 10014);
+    }
+    let q = ctx.cpu.read_mem(query, 60)?;
+    if u32::from_le_bytes(q[..4].try_into().unwrap()) != 60
+        || u32::from_le_bytes(q[20..24].try_into().unwrap()) != 16
+        || flags & 2 == 0
+        || flags & !(2 | 0x1000) != 0
+    {
+        return fail(ctx, 10022);
+    }
+    if [4, 8, 12, 16, 24, 28, 32, 36, 40, 44, 48, 56]
+        .iter()
+        .any(|i| q[*i..*i + 4] != [0; 4])
+    {
+        return fail(ctx, 10045); // Service/filter queries are a separate contract.
+    }
+    match ctx.kernel.vfs.bluetooth.begin_lookup() {
+        Ok(id) => {
+            ctx.cpu.write_mem(output, &id.to_le_bytes())?;
+            Ok(DispatchOutcome::ReturnedR0(0))
+        }
+        Err(e) => fail(ctx, e),
+    }
+}
+fn lookup_next(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    crate::bluetooth::finish_wait(ctx)?;
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        return not_initialized(ctx);
+    }
+    let id = ctx.arg_u32(0)?;
+    let flags = ctx.arg_u32(1)?;
+    let length = ctx.arg_u32(2)?;
+    let ptr = ctx.arg_u32(3)?;
+    if flags & !(0x10 | 0x100) != 0 {
+        return fail(ctx, 10022);
+    }
+    if length == 0
+        || ctx
+            .cpu
+            .check_guest_access(length, 4, pocket_cpu::Prot::READ | pocket_cpu::Prot::WRITE)
+            .is_err()
+    {
+        return fail(ctx, 10014);
+    }
+    let Some(lookup) = ctx.kernel.vfs.bluetooth.lookups.get(&id) else {
+        return fail(ctx, 6);
+    };
+    let result = lookup.result.lock().unwrap().clone();
+    let device = match result {
+        None => return crate::bluetooth::retry(ctx),
+        Some(Err(e)) => return fail(ctx, e),
+        Some(Ok(devices)) => match devices.get(lookup.index).cloned() {
+            Some(d) => d,
+            None => return fail(ctx, 10110),
+        },
+    };
+    let name: Vec<u8> = device
+        .name
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let Some(required) = u32::try_from(name.len())
+        .ok()
+        .and_then(|n| 124u32.checked_add(n))
+    else {
+        return fail(ctx, 10055);
+    };
+    let capacity = ctx.cpu.read_u32_le(length)?;
+    if capacity < required || ptr == 0 {
+        ctx.cpu.write_mem(length, &required.to_le_bytes())?;
+        return fail(ctx, 10014);
+    }
+    if ptr.checked_add(required).is_none()
+        || ctx
+            .cpu
+            .check_guest_access(ptr, required, pocket_cpu::Prot::WRITE)
+            .is_err()
+    {
+        ctx.cpu.write_mem(length, &required.to_le_bytes())?;
+        return fail(ctx, 10014);
+    }
+    let mut bytes = vec![0; required as usize];
+    for (offset, value) in [
+        (0, 60),
+        (4, ptr + 124),
+        (20, 16),
+        (44, 1),
+        (48, ptr + 60),
+        (68, ptr + 84),
+        (72, 40),
+        (76, 1),
+        (80, 3),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[84..86].copy_from_slice(&32u16.to_le_bytes());
+    bytes[92..100].copy_from_slice(&device.address.to_le_bytes());
+    bytes[124..].copy_from_slice(&name);
+    ctx.cpu.write_mem(ptr, &bytes)?;
+    ctx.kernel.vfs.bluetooth.lookups.get_mut(&id).unwrap().index += 1;
+    Ok(DispatchOutcome::ReturnedR0(0))
+}
+fn lookup_end(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    if ctx.kernel.vfs.bluetooth.startups == 0 {
+        return not_initialized(ctx);
+    }
+    let id = ctx.arg_u32(0)?;
+    if ctx.kernel.vfs.bluetooth.lookups.remove(&id).is_none() {
+        fail(ctx, 6)
+    } else {
+        Ok(DispatchOutcome::ReturnedR0(0))
+    }
+}
+
+fn not_initialized(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    ctx.kernel
+        .winsock_last_errors
+        .insert(ctx.kernel.current_thread, WSANOTINITIALISED);
+    Ok(DispatchOutcome::ReturnedR0(SOCKET_ERROR))
+}
+
+fn get_last_error(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    Ok(DispatchOutcome::ReturnedR0(
+        *ctx.kernel
+            .winsock_last_errors
+            .get(&ctx.kernel.current_thread)
+            .unwrap_or(&0),
     ))
 }
 
-fn write_u32(ctx: &mut CallCtx<'_>, pointer: u32, value: u32) -> Result<(), SocketError> {
-    ctx.cpu
-        .write_mem(pointer, &value.to_le_bytes())
-        .map_err(|_| SocketError::Fault)
-}
-
-fn copy_received_packet(
-    ctx: &mut CallCtx<'_>,
-    buffer: u32,
-    capacity: usize,
-    data: Vec<u8>,
-) -> DispatchOutcome {
-    if data.len() > capacity {
-        return socket_error(ctx, SocketError::MessageTooLarge);
-    }
-    let copied = data.len();
-    if copied > 0 && (buffer == 0 || ctx.cpu.write_mem(buffer, &data[..copied]).is_err()) {
-        return socket_error(ctx, SocketError::Fault);
-    }
-    DispatchOutcome::ReturnedR0(copied as u32)
-}
-
-fn make_wsa_data(version: u16) -> [u8; WSADATA_SIZE] {
-    let mut data = [0u8; WSADATA_SIZE];
-    data[..2].copy_from_slice(&version.to_le_bytes());
-    data[2..4].copy_from_slice(&WSA_VERSION_2_2.to_le_bytes());
-    write_fixed_string(&mut data[4..261], "PocketHLE loopback Winsock");
-    write_fixed_string(&mut data[261..390], "Local-only IPv4");
-    data[390..392].copy_from_slice(&128u16.to_le_bytes());
-    data[392..394].copy_from_slice(&(MAX_DATAGRAM_BYTES as u16).to_le_bytes());
-    data[396..400].copy_from_slice(&0u32.to_le_bytes());
-    data
-}
-
-fn write_fixed_string(output: &mut [u8], text: &str) {
-    let count = output.len().saturating_sub(1).min(text.len());
-    output[..count].copy_from_slice(&text.as_bytes()[..count]);
-}
-
-fn make_hostent(base: u32, address: u32, name: &str) -> [u8; HOSTENT_SIZE] {
-    let mut data = [0u8; HOSTENT_SIZE];
-    data[0..4].copy_from_slice(&base.wrapping_add(32).to_le_bytes());
-    data[4..8].copy_from_slice(&base.wrapping_add(16).to_le_bytes());
-    data[8..10].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    data[10..12].copy_from_slice(&4u16.to_le_bytes());
-    data[12..16].copy_from_slice(&base.wrapping_add(20).to_le_bytes());
-    data[16..20].copy_from_slice(&0u32.to_le_bytes());
-    data[20..24].copy_from_slice(&base.wrapping_add(28).to_le_bytes());
-    data[24..28].copy_from_slice(&0u32.to_le_bytes());
-    data[28..32].copy_from_slice(&address.to_le_bytes());
-    write_fixed_string(&mut data[32..], name);
-    data
-}
-
-fn socket_error(ctx: &mut CallCtx<'_>, error: SocketError) -> DispatchOutcome {
-    set_winsock_error(ctx, error.code());
-    DispatchOutcome::ReturnedR0(SOCKET_ERROR)
-}
-
-fn set_winsock_error(ctx: &mut CallCtx<'_>, error: u32) {
-    let thread = ctx.kernel.current_thread;
-    ctx.kernel.winsock.set_last_error_for_thread(thread, error);
+fn set_last_error(ctx: &mut CallCtx<'_>) -> Result<DispatchOutcome, KernelError> {
+    let error = ctx.arg_u32(0)?;
+    ctx.kernel
+        .winsock_last_errors
+        .insert(ctx.kernel.current_thread, error);
+    Ok(DispatchOutcome::ReturnedR0(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pocket_kernel::winsock::IPV4_LOOPBACK;
-    use pocket_kernel::Dispatcher;
+    use pocket_cpu::{regs::ArmReg, stub::StubCpu, Cpu};
+    use pocket_kernel::{Dispatcher, Thunk};
+    use pocket_pe::ImportBinding;
 
     #[test]
-    fn dispatcher_registers_quake3_winsock_imports() {
-        let dispatcher = WinCeDispatcher::new();
-        let names = dispatcher.dynamic_names("ws2.dll");
-        for name in [
-            "WSAStartup",
-            "WSAGetLastError",
-            "socket",
-            "bind",
-            "sendto",
-            "recvfrom",
-        ] {
-            assert!(names.contains(&name.to_string()), "missing {name}");
+    fn chicane_inquiry_reuses_capacity_across_increasing_device_names() {
+        use crate::bluetooth::tests::{call, setup};
+        use pocket_kernel::bluetooth::{Device, Lookup};
+        use std::sync::{Arc, Mutex};
+        let (mut cpu, mut kernel, mut dispatcher) = setup();
+        kernel.vfs.bluetooth.startups = 1;
+        kernel.vfs.bluetooth.lookups.insert(
+            1,
+            Lookup {
+                result: Arc::new(Mutex::new(Some(Ok(vec![
+                    Device {
+                        address: 1,
+                        name: "PLT_K100".into(),
+                    },
+                    Device {
+                        address: 2,
+                        name: "BlackBerry KEY2".into(),
+                    },
+                    Device {
+                        address: 3,
+                        name: "A much longer Bluetooth device name".into(),
+                    },
+                ])))),
+                index: 0,
+            },
+        );
+        // The actual ARM loop initializes this DWORD once, outside the loop.
+        cpu.write_mem(0x1204, &1024u32.to_le_bytes()).unwrap();
+        for (index, name) in [
+            "PLT_K100",
+            "BlackBerry KEY2",
+            "A much longer Bluetooth device name",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                call(
+                    &mut cpu,
+                    &mut kernel,
+                    &mut dispatcher,
+                    "ws2.dll",
+                    "WSALookupServiceNextW",
+                    &[1, 0x110, 0x1204, 0x2000]
+                ),
+                DispatchOutcome::ReturnedR0(0)
+            );
+            assert_eq!(cpu.read_u32_le(0x1204).unwrap(), 1024);
+            assert_eq!(
+                cpu.read_mem(0x205c, 8).unwrap(),
+                ((index + 1) as u64).to_le_bytes()
+            );
+            let expected: Vec<u8> = name
+                .encode_utf16()
+                .chain(Some(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(
+                cpu.read_mem(0x207c, expected.len() as u32).unwrap(),
+                expected
+            );
         }
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceNextW",
+                &[1, 0x110, 0x1204, 0x2000]
+            ),
+            DispatchOutcome::ReturnedR0(u32::MAX)
+        );
+        assert_eq!(kernel.winsock_last_errors[&0], 10110);
+        assert_eq!(cpu.read_u32_le(0x1204).unwrap(), 1024);
     }
 
     #[test]
-    fn sockaddr_in_uses_network_byte_order_for_port_and_address_bytes() {
-        let address = SockAddrV4 {
-            address: IPV4_LOOPBACK,
-            port: 27_960,
+    fn bluetooth_inquiry_reports_size_without_consuming_and_writes_guest_pointers() {
+        use crate::bluetooth::tests::{call, setup};
+        let (mut cpu, mut kernel, mut dispatcher) = setup();
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSAStartup",
+                &[0x0202, 0x1800]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        assert_eq!(cpu.read_mem(0x1800, 4).unwrap(), [2, 2, 2, 2]);
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSAStartup",
+                &[0x0202, 0]
+            ),
+            DispatchOutcome::ReturnedR0(10014)
+        );
+        assert_eq!(kernel.vfs.bluetooth.startups, 1);
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "gethostname",
+                &[0x1700, 64]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        assert_eq!(cpu.read_mem(0x1700, 13).unwrap(), b"BT test host\0");
+        let mut query = [0; 60];
+        query[..4].copy_from_slice(&60u32.to_le_bytes());
+        query[20..24].copy_from_slice(&16u32.to_le_bytes());
+        cpu.write_mem(0x1100, &query).unwrap();
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceBeginW",
+                &[0x1100, 2, 0x1200]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        let lookup = cpu.read_u32_le(0x1200).unwrap();
+        let result = kernel.vfs.bluetooth.lookups[&lookup].result.clone();
+        for _ in 0..100 {
+            if result.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(result.lock().unwrap().is_some());
+        cpu.write_mem(0x1204, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceNextW",
+                &[lookup, 0x110, 0x1204, 0]
+            ),
+            DispatchOutcome::ReturnedR0(u32::MAX)
+        );
+        let required = cpu.read_u32_le(0x1204).unwrap();
+        assert!(required > 124);
+        assert_eq!(kernel.vfs.bluetooth.lookups[&lookup].index, 0);
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceNextW",
+                &[lookup, 0x110, 0x1204, 0x2000]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        assert_eq!(cpu.read_u32_le(0x2004).unwrap(), 0x207c);
+        assert_eq!(cpu.read_u32_le(0x2030).unwrap(), 0x203c);
+        assert_eq!(
+            cpu.read_mem(0x205c, 8).unwrap(),
+            0x123456789abcu64.to_le_bytes()
+        );
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceNextW",
+                &[lookup, 0x110, 0x1204, 0x2000]
+            ),
+            DispatchOutcome::ReturnedR0(u32::MAX)
+        );
+        assert_eq!(kernel.winsock_last_errors[&0], 10110);
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSALookupServiceEnd",
+                &[lookup]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSACleanup",
+                &[]
+            ),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        assert_eq!(
+            call(
+                &mut cpu,
+                &mut kernel,
+                &mut dispatcher,
+                "ws2.dll",
+                "WSACleanup",
+                &[]
+            ),
+            DispatchOutcome::ReturnedR0(u32::MAX)
+        );
+        assert!(kernel.thread_last_errors.is_empty());
+    }
+
+    #[test]
+    fn gizmondo_rom_ordinals_resolve_the_offline_handlers() {
+        assert_eq!(
+            crate::ordinals::lookup("WS2.dll", 35).as_deref(),
+            Some("WSAStartup")
+        );
+        assert_eq!(
+            crate::ordinals::lookup("ws2.dll", 71).as_deref(),
+            Some("recv")
+        );
+        assert_eq!(
+            crate::ordinals::lookup("btd.dll", 31).as_deref(),
+            Some("COM_Open")
+        );
+        let mut cpu = StubCpu::new();
+        let mut kernel = crate::gx::tests::fresh_kernel();
+        kernel
+            .vfs
+            .set_bluetooth_service(pocket_kernel::bluetooth::Service::offline());
+        let mut dispatcher = WinCeDispatcher::new();
+        let thunk = Thunk {
+            thunk_va: 0,
+            iat_va: 0,
+            dll: "WS2.dll".into(),
+            binding: ImportBinding::Ordinal(35),
+            friendly_name: None,
         };
-        let bytes = write_sockaddr(address);
-        assert_eq!(&bytes[..2], &2u16.to_le_bytes());
-        assert_eq!(&bytes[2..4], &27_960u16.to_be_bytes());
-        assert_eq!(&bytes[4..8], &[127, 0, 0, 1]);
+        assert_eq!(
+            dispatcher.dispatch(&mut cpu, &thunk, &mut kernel).unwrap(),
+            DispatchOutcome::ReturnedR0(WSASYSNOTREADY)
+        );
     }
 
     #[test]
-    fn hostent_result_contains_a_stable_loopback_address() {
-        let base = 0x5000_1000;
-        let result = make_hostent(base, IPV4_LOOPBACK, "localhost");
+    fn offline_recv_and_thread_errors_are_dispatched_without_touching_buffers() {
+        let mut cpu = StubCpu::new();
+        let mut kernel = crate::gx::tests::fresh_kernel();
+        kernel
+            .vfs
+            .set_bluetooth_service(pocket_kernel::bluetooth::Service::offline());
+        let mut dispatcher = WinCeDispatcher::new();
+        let call = |name: &str,
+                    dispatcher: &mut WinCeDispatcher,
+                    cpu: &mut StubCpu,
+                    kernel: &mut pocket_kernel::KernelState| {
+            let thunk = Thunk {
+                thunk_va: 0,
+                iat_va: 0,
+                dll: "WS2.dll".into(),
+                binding: ImportBinding::Name(name.into()),
+                friendly_name: Some(name.into()),
+            };
+            dispatcher.dispatch(cpu, &thunk, kernel).unwrap()
+        };
+        // Reproduce the demo's NULL receive buffer: no access or fabricated EOF.
+        cpu.write_reg(ArmReg::R0, 0).unwrap();
+        cpu.write_reg(ArmReg::R1, 0).unwrap();
+        cpu.write_reg(ArmReg::R2, 4096).unwrap();
         assert_eq!(
-            u32::from_le_bytes(result[0..4].try_into().unwrap()),
-            base + 32
+            call("recv", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(SOCKET_ERROR)
         );
         assert_eq!(
-            u32::from_le_bytes(result[12..16].try_into().unwrap()),
-            base + 20
+            call("WSAGetLastError", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(WSANOTINITIALISED)
         );
-        assert_eq!(&result[28..32], &[127, 0, 0, 1]);
-        assert_eq!(&result[32..42], b"localhost\0");
+        assert_eq!(
+            call("WSAGetLastError", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(WSANOTINITIALISED)
+        );
+        kernel.current_thread = 1;
+        assert_eq!(
+            call("WSAGetLastError", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(0)
+        );
+        cpu.write_reg(ArmReg::R0, 10038).unwrap();
+        call("WSASetLastError", &mut dispatcher, &mut cpu, &mut kernel);
+        assert_eq!(
+            call("WSAGetLastError", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(10038)
+        );
+        kernel.current_thread = 0;
+        assert_eq!(
+            call("WSAStartup", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(WSASYSNOTREADY)
+        );
+        assert_eq!(
+            call("WSACleanup", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(SOCKET_ERROR)
+        );
+        assert_eq!(
+            call("WSAGetLastError", &mut dispatcher, &mut cpu, &mut kernel),
+            DispatchOutcome::ReturnedR0(WSANOTINITIALISED)
+        );
+        assert!(kernel.thread_last_errors.is_empty());
     }
 }

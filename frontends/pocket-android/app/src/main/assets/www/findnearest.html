@@ -1,0 +1,159 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Find Nearest</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+
+    <!-- Open-Source Leaflet Map Library CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <style>
+        @font-face { font-family: 'GizmondoNative'; src: url('fonts/GizmondoFont.ttf') format('truetype'); }
+        body {
+            margin: 0; padding: 0; width: 320px; height: 240px;
+            font-family: 'GizmondoNative', sans-serif; overflow: hidden; background: #E6E6E6;
+        }
+
+        #map { width: 320px; height: 240px; z-index: 1; }
+
+        /* Gizmondo-styled overlays */
+        .title-badge {
+            position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+            background: rgba(0, 84, 255, 0.85); color: white; padding: 2px 10px;
+            border-radius: 6px; border: 2px solid #fff; z-index: 1000; font-size: 13px;
+            font-weight: bold; pointer-events: none; text-shadow: 1px 1px 0 #000;
+        }
+
+        .status-badge {
+            position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
+            background: rgba(255, 255, 255, 0.9); border: 2px solid #575656;
+            padding: 4px 10px; border-radius: 4px; z-index: 1000; font-size: 11px;
+            font-weight: bold; pointer-events: none; color: #333; white-space: nowrap;
+        }
+
+        /* Custom styling for the Leaflet popups to look more retro */
+        .leaflet-popup-content-wrapper { border-radius: 4px; border: 2px solid #0054ff; padding: 0; }
+        .leaflet-popup-content { margin: 8px; font-family: 'GizmondoNative', sans-serif; font-weight: bold; font-size: 11px; text-align: center; }
+    </style>
+</head>
+<body>
+
+<!-- The Map Container -->
+<div id="map"></div>
+
+<!-- UI Overlays -->
+<div class="title-badge">FIND NEAREST</div>
+<div class="status-badge" id="status">Waiting for GPS Lock...</div>
+
+<script>
+    // Use Stop / Escape key to back out to the shell
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            window.location.href = 'index.html';
+        }
+    });
+
+    // Initialize Map (Zoom controls hidden for screen real estate)
+    const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([51.505, -0.09], 15);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+    // Custom icon for the user so it looks different from the POIs
+    const userIcon = L.icon({
+        iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-blue.png',
+        shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+        iconSize: [25, 41], iconAnchor: [12, 41], popupAnchor: [1, -34], shadowSize: [41, 41]
+    });
+
+    // Custom icon for the discovered locations (Red)
+    const poiIcon = L.icon({
+        iconUrl: 'https://raw.githubusercontent.com/pointhi/leaflet-color-markers/master/img/marker-icon-2x-red.png',
+        shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/0.7.7/images/marker-shadow.png',
+        iconSize: [25, 41], iconAnchor: [12, 41], popupAnchor: [1, -34], shadowSize: [41, 41]
+    });
+
+    let userMarker = null;
+    let hasSearched = false;
+    const statusEl = document.getElementById('status');
+
+    // Ensure Android GPS hardware is awake
+    if (window.NativeBridge && typeof window.NativeBridge.startGps === 'function') {
+        window.NativeBridge.startGps();
+    }
+
+// Function to fetch Points of Interest using OSM's Overpass API
+        async function fetchNearbyPOIs(lat, lon) {
+            statusEl.innerText = "Searching area (2km)...";
+
+            const overpassQuery = `
+                [out:json];
+                node(around:2000,${lat},${lon})["amenity"~"restaurant|cafe|fast_food|pub|fuel|atm|cinema|hospital|parking"];
+                out 25;
+            `;
+
+            // Using the Kumi Systems mirror, which is often faster and less strict than the main .de server
+            const url = `https://overpass.kumi.systems/api/interpreter?data=${encodeURIComponent(overpassQuery)}`;
+
+            try {
+                const response = await fetch(url);
+
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}`);
+                }
+
+                const data = await response.json();
+
+                if (data.elements && data.elements.length > 0) {
+                    statusEl.innerText = `Found ${data.elements.length} locations!`;
+
+                    data.elements.forEach(poi => {
+                        const name = poi.tags.name || poi.tags.amenity.replace('_', ' ').toUpperCase();
+                        const marker = L.marker([poi.lat, poi.lon], { icon: poiIcon }).addTo(map);
+                        marker.bindPopup(`<b>${name}</b><br>${poi.tags.amenity}`);
+                    });
+
+                    setTimeout(() => { statusEl.style.display = 'none'; }, 3000);
+                } else {
+                    statusEl.innerText = "No locations found nearby.";
+                }
+            } catch (err) {
+                console.error("Overpass API Error:", err);
+                // Print the ACTUAL error to the screen so we can debug it
+                statusEl.innerText = "Error: " + err.message;
+            }
+        }
+
+    // Live Poll Data every second
+    setInterval(() => {
+        if (window.NativeBridge && typeof window.NativeBridge.getGpsJson === 'function') {
+            const gpsStr = window.NativeBridge.getGpsJson();
+            if (gpsStr && gpsStr !== "{}") {
+                const gps = JSON.parse(gpsStr);
+                const hasLock = (gps.lat !== 0 && gps.lon !== 0);
+
+                if (hasLock) {
+                    const latLng = [gps.lat, gps.lon];
+
+                    // Keep the user's blue dot updated as they move
+                    if (!userMarker) {
+                        userMarker = L.marker(latLng, { icon: userIcon }).addTo(map);
+                        userMarker.bindPopup("You are here").openPopup();
+                    } else {
+                        userMarker.setLatLng(latLng);
+                    }
+
+                    // We only want to snap the camera and do the heavy POI network search ONCE upon first getting a lock
+                    if (!hasSearched) {
+                        hasSearched = true;
+                        map.setView(latLng, 14); // Zoom out slightly more for 'Find Nearest' to see more of the radius
+                        fetchNearbyPOIs(gps.lat, gps.lon);
+                    }
+                }
+            }
+        }
+    }, 1000);
+</script>
+</body>
+</html>

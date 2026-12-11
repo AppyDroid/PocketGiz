@@ -1,0 +1,10 @@
+<THEME tic="0x000000" tfc="0x000000" tdc="0x000000" ft="Energii Bold" ><DEFINEMACROGROUP ti="SKIN_VERSION" ><TB xP="15" yP="167" xs="130" ys="20" ft="Energii Condensed Bold" tic="color5" th="13" tx="#1230" ></TB
+><TB xP="150" yP="167" xs="170" ys="20" ft="Energii Condensed Bold" tic="color5" th="13" tx="1.19.0001" ></TB
+></DEFINEMACROGROUP
+><MN bi="backgrounds\tat_general_back.gif" mv="v" ><MI ds="y" d="80" xP="130" yP="6" di="icons\generic\tat_spinningglobe.gif" tc="0xff00ff" ></MI
+><LANGUAGESELBOX xP="26" yP="73" xs="270" ys="16" il="icons\generic\tat_highlight_longcircle_under.gif" fi="icons\n_b_tat\n_b_tat_highlight_longcircle.gif" tc="0xff00ff" nbgc="y" tic="color1" tfc="color2" tdc="color3" th="13" ></LANGUAGESELBOX
+><SP tc="0xff00ff" xP="87" yP="102" xs="146" ys="110" ></SP
+><SS xP="26" yP="218" xs="270" ys="16" il="icons\generic\tat_highlight_longcircle_under.gif" fi="icons\n_b_tat\n_b_tat_highlight_longcircle.gif" tc="0xff00ff" nbgc="y" tic="color1" tfc="color2" tdc="color3" th="13" ></SS
+></MN
+></THEME
+>

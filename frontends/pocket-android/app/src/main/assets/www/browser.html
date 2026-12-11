@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WinCE Web Browser Launcher</title>
+</head>
+<body style="background: black; color: white; display: flex; justify-content: center; align-items: center; height: 100vh;">
+<h3>Starting Browser...</h3>
+<script>
+    // Trigger the native Android Kotlin Bridge!
+    if (window.NativeBridge && typeof window.NativeBridge.openNativeBrowser === 'function') {
+        window.NativeBridge.openNativeBrowser("https://www.msn.com/en-gb");
+    } else {
+        document.body.innerHTML = "<h3>Error: NativeBridge not found.</h3>";
+    }
+</script>
+</body>
+</html>

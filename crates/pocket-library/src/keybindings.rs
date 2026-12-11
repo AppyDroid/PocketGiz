@@ -43,7 +43,11 @@ mod vk {
     pub const SHIFT: u16 = 0x10;
     pub const CTRL: u16 = 0x11;
     pub const ESCAPE: u16 = 0x1B;
+    pub const F1: u16 = 0x70;
+    pub const F2: u16 = 0x71;
     pub const F3: u16 = 0x72;
+    pub const F4: u16 = 0x73;
+    pub const F11: u16 = 0x7A;
 }
 
 /// One button on the emulated device.
@@ -63,13 +67,19 @@ pub enum GuestButton {
     ButtonC,
     Soft1,
     Soft2,
-    /// Gizmondo's turbo key (`VK_F3`).
+    /// Legacy PocketHLE turbo helper. Not a physical Gizmondo button.
     Turbo,
+    /// Gizmondo top-row ("piano") hardware buttons.
+    GizPiano1,
+    GizPiano2,
+    GizPiano3,
+    GizPiano4,
+    GizPiano5,
 }
 
 impl GuestButton {
     /// Every button, in the order the settings UI lists them.
-    pub const ALL: [GuestButton; 11] = [
+    pub const ALL: [GuestButton; 16] = [
         GuestButton::DpadUp,
         GuestButton::DpadDown,
         GuestButton::DpadLeft,
@@ -81,6 +91,11 @@ impl GuestButton {
         GuestButton::Soft1,
         GuestButton::Soft2,
         GuestButton::Turbo,
+        GuestButton::GizPiano1,
+        GuestButton::GizPiano2,
+        GuestButton::GizPiano3,
+        GuestButton::GizPiano4,
+        GuestButton::GizPiano5,
     ];
 
     /// The virtual-key code this button sends into the guest.
@@ -97,42 +112,60 @@ impl GuestButton {
             GuestButton::Soft1 => vk::TAB,
             GuestButton::Soft2 => vk::ESCAPE,
             GuestButton::Turbo => vk::F3,
+            GuestButton::GizPiano1 => vk::F1,
+            GuestButton::GizPiano2 => vk::F2,
+            GuestButton::GizPiano3 => vk::F3,
+            GuestButton::GizPiano4 => vk::F4,
+            // Official Gizmondo Keys SDK: Piano 5 is VK_F11, not VK_F5.
+            GuestButton::GizPiano5 => vk::F11,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            GuestButton::DpadUp => "D-pad up",
-            GuestButton::DpadDown => "D-pad down",
-            GuestButton::DpadLeft => "D-pad left",
-            GuestButton::DpadRight => "D-pad right",
-            GuestButton::Action => "Action / confirm",
-            GuestButton::ButtonA => "Button A",
-            GuestButton::ButtonB => "Button B",
-            GuestButton::ButtonC => "Button C",
-            GuestButton::Soft1 => "Soft key 1",
-            GuestButton::Soft2 => "Soft key 2",
+            GuestButton::DpadUp => "D-pad up / Gizmondo ↑",
+            GuestButton::DpadDown => "D-pad down / Gizmondo ↓",
+            GuestButton::DpadLeft => "D-pad left / Gizmondo ←",
+            GuestButton::DpadRight => "D-pad right / Gizmondo →",
+            GuestButton::Action => "Action / Gizmondo South (Play)",
+            GuestButton::ButtonA => "Button A / Gizmondo North (Stop)",
+            GuestButton::ButtonB => "Button B / Gizmondo East (Forward)",
+            GuestButton::ButtonC => "Button C / Gizmondo West (Rewind)",
+            GuestButton::Soft1 => "Soft key 1 / Gizmondo L",
+            GuestButton::Soft2 => "Soft key 2 / Gizmondo R",
             GuestButton::Turbo => "Turbo",
+            GuestButton::GizPiano1 => "Gizmondo Home (Piano 1)",
+            GuestButton::GizPiano2 => "Gizmondo Volume (Piano 2)",
+            GuestButton::GizPiano3 => "Gizmondo Brightness (Piano 3)",
+            GuestButton::GizPiano4 => "Gizmondo Alert (Piano 4)",
+            GuestButton::GizPiano5 => "Gizmondo Power (Piano 5)",
         }
     }
 
     /// Host keys bound to this button out of the box.
     ///
-    /// These reproduce the table the desktop launcher used to hard-code,
-    /// so a user who never opens the keybinding screen sees no change.
+    /// Defaults shared by PocketPC and the Gizmondo skin. The guest VKs stay
+    /// compatible with GAPI; only the host-side shortcuts are user preferences.
     pub fn default_keys(self) -> &'static [&'static str] {
         match self {
-            GuestButton::DpadUp => &["Up"],
-            GuestButton::DpadDown => &["Down"],
-            GuestButton::DpadLeft => &["Left"],
-            GuestButton::DpadRight => &["Right"],
-            GuestButton::Action => &["Enter"],
-            GuestButton::ButtonA => &["A"],
-            GuestButton::ButtonB => &["B", "Space"],
-            GuestButton::ButtonC => &["C"],
-            GuestButton::Soft1 => &["Tab", "1"],
-            GuestButton::Soft2 => &["Escape", "2"],
-            GuestButton::Turbo => &["S", "F3"],
+            // Defaults are chosen for the Gizmondo skin while retaining the
+            // same guest VKs used by PocketPC/GAPI titles.
+            GuestButton::DpadUp => &["Z"],
+            GuestButton::DpadDown => &["S"],
+            GuestButton::DpadLeft => &["Q"],
+            GuestButton::DpadRight => &["D"],
+            GuestButton::Action => &["Down"],
+            GuestButton::ButtonA => &["Up"],
+            GuestButton::ButtonB => &["Right"],
+            GuestButton::ButtonC => &["Left"],
+            GuestButton::Soft1 => &["1"],
+            GuestButton::Soft2 => &["2"],
+            GuestButton::Turbo => &["T"],
+            GuestButton::GizPiano1 => &["F1"],
+            GuestButton::GizPiano2 => &["F2"],
+            GuestButton::GizPiano3 => &["F3"],
+            GuestButton::GizPiano4 => &["F4"],
+            GuestButton::GizPiano5 => &["F5"],
         }
     }
 }
@@ -267,14 +300,15 @@ impl KeyBindings {
     pub fn fill_missing_buttons(&mut self) {
         for button in GuestButton::ALL {
             if !self.bindings.iter().any(|b| b.button == button) {
-                self.bindings.push(KeyBinding {
-                    button,
-                    keys: button
-                        .default_keys()
-                        .iter()
-                        .map(|k| (*k).to_string())
-                        .collect(),
-                });
+                // Use the normal binding path so a newly introduced default
+                // (notably Gizmondo Brightness = host F3) cannot leave the
+                // same host key attached to an older control such as Turbo.
+                let keys = button
+                    .default_keys()
+                    .iter()
+                    .map(|k| (*k).to_string())
+                    .collect();
+                self.set_keys(button, keys);
             }
         }
     }
@@ -305,16 +339,21 @@ mod tests {
             bindings.button_for_key("Left"),
             Some(GuestButton::DpadRight)
         );
-        assert!(bindings.keys_for(GuestButton::DpadLeft).is_empty());
+        assert!(!bindings
+            .keys_for(GuestButton::DpadLeft)
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case("Left")));
     }
 
     #[test]
     fn lookup_is_case_insensitive_and_maps_to_vk() {
         let bindings = KeyBindings::default();
-        assert_eq!(bindings.vk_for_key("up"), Some(0x26));
-        // egui parses both spellings of the arrows, so both must resolve.
-        assert_eq!(bindings.vk_for_key("ArrowUp"), Some(0x26));
-        assert_eq!(bindings.vk_for_key("Enter"), Some(0x0D));
+        assert_eq!(bindings.vk_for_key("z"), Some(0x26));
+        // The arrow keys are the Gizmondo face buttons in the default layout.
+        assert_eq!(bindings.vk_for_key("ArrowUp"), Some(0x11));
+        assert_eq!(bindings.vk_for_key("F3"), Some(0x72));
+        // Host F5 drives Piano 5, whose guest-side code is VK_F11.
+        assert_eq!(bindings.vk_for_key("F5"), Some(0x7A));
         assert_eq!(bindings.vk_for_key("F12"), None);
     }
 
@@ -351,5 +390,201 @@ mod tests {
         assert!(json.starts_with('['), "expected a JSON array, got {json}");
         let back: KeyBindings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, bindings);
+    }
+}
+
+/// Position-based names remain stable across controller brands. Nintendo's
+/// South button is B, East is A, North is X and West is Y.
+fn xbox_gamepad_bindings() -> std::collections::BTreeMap<String, GuestButton> {
+    use GuestButton::*;
+    [
+        ("DPadUp", DpadUp),
+        ("DPadDown", DpadDown),
+        ("DPadLeft", DpadLeft),
+        ("DPadRight", DpadRight),
+        ("LeftStickUp", DpadUp),
+        ("LeftStickDown", DpadDown),
+        ("LeftStickLeft", DpadLeft),
+        ("LeftStickRight", DpadRight),
+        ("South", Action),
+        ("North", ButtonA),
+        ("East", ButtonB),
+        ("West", ButtonC),
+        ("LeftTrigger", Soft1),
+        ("RightTrigger", Soft2),
+        ("LeftTrigger2", Turbo),
+        ("Start", GizPiano1),
+    ]
+    .into_iter()
+    .map(|(name, button)| (name.to_owned(), button))
+    .collect()
+}
+
+pub fn default_gamepad_bindings() -> std::collections::BTreeMap<String, GuestButton> {
+    if cfg!(feature = "steam-deck") {
+        steam_deck_gamepad_bindings()
+    } else {
+        xbox_gamepad_bindings()
+    }
+}
+
+pub fn steam_deck_gamepad_bindings() -> std::collections::BTreeMap<String, GuestButton> {
+    let mut bindings = xbox_gamepad_bindings();
+    bindings.remove("LeftTrigger"); // L1 is a host action, never a guest key.
+    bindings.insert("RightTrigger".into(), GuestButton::GizPiano1);
+    bindings.insert("LeftTrigger2".into(), GuestButton::Soft1);
+    bindings.insert("RightTrigger2".into(), GuestButton::Soft2);
+    bindings.insert("Start".into(), GuestButton::GizPiano2);
+    bindings
+}
+
+/// Upgrade only the exact first factory Deck preset, preserving user mappings.
+pub fn migrate_steam_deck_gamepad_bindings(
+    bindings: &mut std::collections::BTreeMap<String, GuestButton>,
+) {
+    if !cfg!(feature = "steam-deck") {
+        return;
+    }
+    let mut previous = steam_deck_gamepad_bindings();
+    previous.insert("Start".into(), GuestButton::GizPiano1);
+    if *bindings == previous {
+        *bindings = steam_deck_gamepad_bindings();
+    }
+}
+
+/// Xbox LB / Steam Deck L1 toggles host fullscreen.
+pub fn default_gamepad_fullscreen() -> Option<String> {
+    cfg!(feature = "steam-deck").then(|| "LeftTrigger".to_owned())
+}
+
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+    #[test]
+    fn legacy_deck_factory_preset_migrates_without_overwriting_custom_controls() {
+        let current = steam_deck_gamepad_bindings();
+        let mut previous = current.clone();
+        previous.insert("Start".into(), GuestButton::GizPiano1);
+        migrate_steam_deck_gamepad_bindings(&mut previous);
+        if cfg!(feature = "steam-deck") {
+            assert_eq!(previous, current);
+        } else {
+            assert_eq!(previous.get("Start"), Some(&GuestButton::GizPiano1));
+        }
+        let mut custom = current.clone();
+        custom.insert("Start".into(), GuestButton::ButtonA);
+        let saved = custom.clone();
+        migrate_steam_deck_gamepad_bindings(&mut custom);
+        assert_eq!(custom, saved);
+    }
+
+    #[test]
+    fn build_defaults_are_scoped_to_the_deck_edition() {
+        let config: crate::LauncherConfig = serde_json::from_str("{}").unwrap();
+        if cfg!(feature = "steam-deck") {
+            assert!(config.gamepad_toggles_fullscreen("LeftTrigger"));
+            assert_eq!(config.gamepad_bindings, steam_deck_gamepad_bindings());
+        } else {
+            assert_eq!(config.gamepad_fullscreen, None);
+            assert_eq!(config.gamepad_bindings, xbox_gamepad_bindings());
+        }
+    }
+    #[test]
+    fn xbox_deck_preset_separates_host_fullscreen_from_gizmondo_keys() {
+        let mut config = crate::LauncherConfig::default();
+        config.gamepad_bindings = steam_deck_gamepad_bindings();
+        config.gamepad_fullscreen = Some("LeftTrigger".into());
+        assert!(config.gamepad_toggles_fullscreen("LeftTrigger"));
+        assert!(!config.gamepad_bindings.contains_key("LeftTrigger"));
+        assert_eq!(
+            config.gamepad_bindings.get("Start"),
+            Some(&GuestButton::GizPiano2)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("RightTrigger"),
+            Some(&GuestButton::GizPiano1)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("LeftTrigger2"),
+            Some(&GuestButton::Soft1)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("RightTrigger2"),
+            Some(&GuestButton::Soft2)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("South"),
+            Some(&GuestButton::Action)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("North"),
+            Some(&GuestButton::ButtonA)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("East"),
+            Some(&GuestButton::ButtonB)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("West"),
+            Some(&GuestButton::ButtonC)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("DPadUp"),
+            Some(&GuestButton::DpadUp)
+        );
+        assert_eq!(
+            config.gamepad_bindings.get("LeftStickUp"),
+            Some(&GuestButton::DpadUp)
+        );
+    }
+    #[test]
+    fn fullscreen_defaults_preserve_custom_guest_bindings_and_disabled_setting() {
+        let mut config: crate::LauncherConfig = serde_json::from_str("{}").unwrap();
+        config.gamepad_bindings = steam_deck_gamepad_bindings();
+        config.gamepad_fullscreen = Some("LeftTrigger".into());
+        assert!(config.gamepad_toggles_fullscreen("LeftTrigger"));
+        assert!(!config.gamepad_toggles_fullscreen("Start"));
+        config
+            .gamepad_bindings
+            .insert("LeftTrigger".into(), GuestButton::GizPiano5);
+        assert!(!config.gamepad_toggles_fullscreen("LeftTrigger"));
+        config.gamepad_bindings.remove("LeftTrigger");
+        config.gamepad_fullscreen = None;
+        let saved = serde_json::to_string(&config).unwrap();
+        let loaded: crate::LauncherConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.gamepad_fullscreen, None);
+        assert!(!loaded.gamepad_toggles_fullscreen("LeftTrigger"));
+        config.gamepad_fullscreen = Some("RightThumb".into());
+        let saved = serde_json::to_string(&config).unwrap();
+        let loaded: crate::LauncherConfig = serde_json::from_str(&saved).unwrap();
+        assert!(loaded.gamepad_toggles_fullscreen("RightThumb"));
+    }
+    #[test]
+    fn old_config_gets_controller_defaults_and_custom_bindings_survive() {
+        let old: crate::LauncherConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            old.gamepad_bindings.get("South"),
+            Some(&GuestButton::Action)
+        );
+        let mut custom = old;
+        custom.gamepad_bindings.clear();
+        custom
+            .gamepad_bindings
+            .insert("East".into(), GuestButton::Action);
+        let saved = serde_json::to_string(&custom).unwrap();
+        let loaded: crate::LauncherConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.gamepad_bindings.len(), 1);
+        assert_eq!(
+            loaded.gamepad_bindings.get("East"),
+            Some(&GuestButton::Action)
+        );
+        assert_eq!(
+            loaded.keybindings.vk_for_key("Z"),
+            Some(GuestButton::DpadUp.vk())
+        );
+        custom.gamepad_bindings.clear();
+        let empty: crate::LauncherConfig =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!(empty.gamepad_bindings.is_empty());
     }
 }

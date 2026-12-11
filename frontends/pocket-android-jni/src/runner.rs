@@ -43,7 +43,11 @@
 //! exits, which lets the polling loop on the UI thread notice the
 //! session ended and stop calling back in).
 
+use pocket_core::kernel::{
+    handles::HandleTable, memory_division::MemoryDivision, ProcessHandleContext,
+};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -56,17 +60,18 @@ use pocket_library::{is_gizmondo_game, CpuBackendPref, GameEntry, Library};
 
 const FRAME_PUSH_INTERVAL: Duration = Duration::from_millis(16);
 
-/// UNO's 480×800 framebuffer expands to 1.5 MB per RGBA snapshot. Sending
-/// that at 60 Hz already moves over 90 MB/s before JNI copies and GL uploads;
-/// cap WVGA-sized Android presentation at 30 Hz without delaying input polling.
-const HIGH_RES_FRAME_PUSH_INTERVAL: Duration = Duration::from_millis(33);
-
-fn frame_push_interval(width: u32, height: u32) -> Duration {
-    if u64::from(width) * u64::from(height) >= 480 * 800 {
-        HIGH_RES_FRAME_PUSH_INTERVAL
-    } else {
-        FRAME_PUSH_INTERVAL
+fn presentation_phase(last: Option<Instant>, now: Instant) -> Option<Instant> {
+    let Some(last) = last else {
+        return Some(now);
+    };
+    let elapsed = now.saturating_duration_since(last);
+    if elapsed < FRAME_PUSH_INTERVAL {
+        return None;
     }
+    // Skip missed slots after a pause; never send a burst of catch-up frames.
+    let remainder =
+        Duration::from_nanos((elapsed.as_nanos() % FRAME_PUSH_INTERVAL.as_nanos()) as u64);
+    Some(now - remainder)
 }
 
 /// Snapshot of the guest framebuffer plus the dimensions Kotlin
@@ -107,6 +112,7 @@ pub enum InputCommand {
 /// Shared between the worker thread and the UI thread for the
 /// lifetime of one game session.
 pub(crate) struct SessionState {
+    stop_all: Arc<AtomicBool>,
     /// Latest framebuffer the guest produced. The polling loop on
     /// the UI thread drains this slot and paints it; a write
     /// overwrites whatever was there because the UI only ever
@@ -128,6 +134,7 @@ pub(crate) struct SessionState {
 impl SessionState {
     fn new() -> Self {
         Self {
+            stop_all: Arc::new(AtomicBool::new(false)),
             latest_frame: Mutex::new(None),
             running: Mutex::new(true),
             summary: Mutex::new(None),
@@ -181,6 +188,7 @@ impl Session {
     }
 
     pub fn request_stop(&self) {
+        self.state.stop_all.store(true, Ordering::Release);
         self.send_input(InputCommand::Stop);
     }
 
@@ -193,7 +201,7 @@ impl Session {
     pub fn finish(mut self) -> String {
         // Belt-and-braces: ask the worker to stop in case the
         // caller forgot to.
-        let _ = self.input_tx.send(InputCommand::Stop);
+        self.request_stop();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -249,11 +257,66 @@ fn run_game_to_completion(
     state: &Arc<SessionState>,
     input_rx: Receiver<InputCommand>,
 ) -> String {
+    let card_root = entry.extracted_dir(library_root);
+    let mut hook = SessionHook::new(Arc::clone(state), input_rx);
+    run_process(
+        library_root,
+        entry,
+        &card_root,
+        None,
+        None,
+        None,
+        None,
+        &mut hook,
+    )
+    .0
+}
+
+#[derive(Clone)]
+struct LaunchContext {
+    library_root: PathBuf,
+    entry: GameEntry,
+    card_root: PathBuf,
+}
+
+struct ProcessStartup {
+    ack: Option<Sender<Result<(), u32>>>,
+    table: HandleTable,
+    command_line: String,
+    error: u32,
+}
+impl Drop for ProcessStartup {
+    fn drop(&mut self) {
+        if let Some(ack) = self.ack.take() {
+            let _ = ack.send(Err(self.error));
+        }
+    }
+}
+struct ChildJob {
+    table: HandleTable,
+    thread: JoinHandle<(String, u32)>,
+}
+
+fn run_process(
+    library_root: &std::path::Path,
+    entry: &GameEntry,
+    card_root: &std::path::Path,
+    guest_path: Option<&str>,
+    inherited_ram: Option<MemoryDivision>,
+    handle_context: Option<ProcessHandleContext>,
+    mut startup: Option<ProcessStartup>,
+    hook: &mut SessionHook,
+) -> (String, u32) {
+    let state = Arc::clone(&hook.state);
     let mut summary_lines = vec![
         format!("Game: {}", entry.display_name),
         format!("Backend: {}", entry.settings.cpu_backend.label()),
     ];
-    let exe = entry.launch_path(library_root);
+    let exe = if guest_path.is_some() {
+        entry.executable_path(library_root)
+    } else {
+        entry.launch_path(library_root)
+    };
     let image = pocket_core::pe::load_file(&exe);
     let machine = image
         .as_ref()
@@ -269,19 +332,23 @@ fn run_game_to_completion(
     if let Ok(image) = &image {
         if let Some(runtime) = &image.managed_runtime {
             let screen = entry.settings.screen.size();
-            if crate::managed_game::supports(&exe) {
+            if guest_path.is_none() && crate::managed_game::supports(&exe) {
                 summary_lines.push(
                     "Managed image: using the Android vAlienAttack compatibility renderer."
                         .to_string(),
                 );
                 summary_lines.push(format!("Screen: {}x{}", screen.0, screen.1));
-                let renderer_summary = crate::managed_game::run(&exe, state, input_rx, screen);
-                return format!("{}\n{renderer_summary}", summary_lines.join("\n"));
+                let renderer_summary =
+                    crate::managed_game::run(&exe, &state, hook.take_input_receiver(), screen);
+                return (
+                    format!("{}\n{renderer_summary}", summary_lines.join("\n")),
+                    0,
+                );
             }
             summary_lines.push(format!(
                 "Managed image: CLR metadata {runtime} (.NET Compact Framework). Android has no general CLR backend for this title."
             ));
-            return summary_lines.join("\n");
+            return (summary_lines.join("\n"), 0xc0000135);
         }
     }
 
@@ -294,9 +361,8 @@ fn run_game_to_completion(
         CpuBackendPref::Unicorn => match build_unicorn_for_machine(machine) {
             Ok(emu) => emu,
             Err(e) => {
-                summary_lines.push(format!("Unicorn unavailable, falling back to stub: {e}"));
-                effective_backend = CpuBackendPref::Stub;
-                Emulator::with_stub_cpu()
+                summary_lines.push(format!("Unicorn unavailable: {e}"));
+                return (summary_lines.join("\n"), 0xc0000135);
             }
         },
         CpuBackendPref::Stub => match build_unicorn_for_machine(machine) {
@@ -309,7 +375,7 @@ fn run_game_to_completion(
                 effective_backend = CpuBackendPref::Unicorn;
                 emu
             }
-            Err(_) => Emulator::with_stub_cpu(),
+            Err(e) => return (format!("Unicorn unavailable: {e}"), 0xc0000135),
         },
     };
     summary_lines.push(format!("Effective backend: {}", effective_backend.label()));
@@ -320,9 +386,91 @@ fn run_game_to_completion(
 
     if let Err(e) = emu.load_pe(&exe) {
         summary_lines.push(format!("load_pe failed: {e:#}"));
-        return summary_lines.join("\n");
+        return (summary_lines.join("\n"), 0xc0000135);
     }
 
+    let is_gizmondo = is_gizmondo_game(entry, library_root);
+    if is_gizmondo {
+        if let Ok(image) = &image {
+            crate::colors_trace::install(&mut emu, image);
+        }
+    }
+    if let Some(context) = handle_context {
+        context.table.defer_process_exit();
+        emu.process_mut()
+            .unwrap()
+            .state
+            .attach_handle_context(context);
+    }
+    let ram = inherited_ram.or_else(|| is_gizmondo.then(MemoryDivision::gizmondo_sdk_default));
+    if !emu.set_memory_division(ram) {
+        if let Some(startup) = startup.as_mut() {
+            startup.error = 8;
+        }
+        summary_lines.push("Insufficient device RAM to load process".to_string());
+        return (summary_lines.join("\n"), 0xc0000135);
+    }
+    let registry_path = library_root.join(if is_gizmondo {
+        "registry-gizmondo.json"
+    } else {
+        "registry-pocketpc.json"
+    });
+    let launcher_config = pocket_library::Library::open(library_root)
+        .map(|l| l.config().clone())
+        .unwrap_or_default();
+    emu.set_unimplemented_api_sink(Box::new(crate::unimplemented_log::UnimplementedLog::new(
+        library_root.join("pockethle-unimplemented.log"),
+        entry.display_name.clone(),
+        exe.display().to_string(),
+        Arc::new(std::sync::atomic::AtomicBool::new(
+            launcher_config.log_unimplemented_apis,
+        )),
+    )));
+    log::set_max_level(match launcher_config.verbosity {
+        0 => log::LevelFilter::Warn,
+        1 => log::LevelFilter::Info,
+        2 => log::LevelFilter::Debug,
+        _ => log::LevelFilter::Trace,
+    });
+    let hardware = (
+        launcher_config.bluetooth_enabled,
+        launcher_config.camera_enabled,
+        launcher_config.gps_enabled,
+    );
+    if let Some(process) = emu.process_mut() {
+        process.state.vfs.bluetooth.service.set_allowed(hardware.0);
+        process.state.vfs.camera_service().set_allowed(hardware.1);
+        process.state.vfs.gps_service().set_allowed(hardware.2);
+        if is_gizmondo && launcher_config.gps_fixed_enabled {
+            let gps = process.state.vfs.gps_service();
+            if let Err(e) = gps.set_fixed_position(Some((
+                launcher_config.gps_fixed_latitude,
+                launcher_config.gps_fixed_longitude,
+            ))) {
+                return (format!("Invalid fixed GPS coordinates: {e}"), 0xc000000d);
+            }
+            gps.set_allowed(true);
+            log::info!("GPS1 fixed simulation activated on Android");
+        }
+        if let Err(e) = process.state.registry.configure_persistence(&registry_path) {
+            summary_lines.push(format!("Cannot load device registry: {e}"));
+            return (summary_lines.join("\n"), 0xc0000135);
+        }
+        if is_gizmondo {
+            process
+                .state
+                .internet
+                .set_gprs_enabled(launcher_config.gprs_enabled);
+            if let Err(e) = pocket_core::kernel::colors::configure(
+                &mut process.state,
+                &launcher_config.colors_server_url,
+                &launcher_config.colors_terminal_id,
+            ) {
+                summary_lines.push(e);
+                return (summary_lines.join("\n"), 0xc0000135);
+            }
+        }
+    }
     for value in &entry.registry {
         let registry_value = if let Some(text) = value.string.as_deref() {
             pocket_core::kernel::registry::RegistryValue::Sz(text.to_string())
@@ -331,26 +479,37 @@ fn run_game_to_completion(
         } else {
             continue;
         };
-        emu.set_registry_value(&value.key, &value.name, registry_value);
+        let saved = emu
+            .process()
+            .and_then(|p| p.state.registry.value(&value.key, &value.name));
+        if saved.is_none() || value.name.eq_ignore_ascii_case("InstallDir") {
+            emu.set_registry_value(&value.key, &value.name, registry_value);
+        }
     }
 
     // The tap has to be published before the guest runs: the Kotlin
     // feeder thread starts polling as soon as the surface is up.
-    if let Ok(mut slot) = state.audio.lock() {
-        *slot = emu.audio_tap();
+    if guest_path.is_none() {
+        if let Ok(mut slot) = state.audio.lock() {
+            *slot = emu.audio_tap();
+        }
     }
     emu.start_audio();
-    let (screen_width, screen_height) = entry.settings.screen.size();
+    let (screen_width, screen_height) = if is_gizmondo {
+        (320, 240)
+    } else {
+        entry.settings.screen.size()
+    };
     emu.set_screen_size(screen_width, screen_height);
     summary_lines.push(format!("Screen: {screen_width}x{screen_height}"));
     let extracted = entry.extracted_dir(library_root);
     emu.mount_read_only_dir("\\Application\\", &extracted);
     emu.mount_read_only_dir("\\Program Files\\", &extracted);
     emu.mount_read_only_dir("\\Program Files\\Game\\", &extracted);
-    let is_gizmondo = is_gizmondo_game(entry, library_root);
     if is_gizmondo {
-        emu.mount_read_only_dir("\\SD Card\\", &extracted);
-        emu.mount_read_only_dir("\\Storage Card\\", &extracted);
+        emu.mount_save_dir("\\Flash Disk\\", library_root.join("flash"));
+        emu.mount_read_only_dir("\\SD Card\\", card_root);
+        emu.mount_read_only_dir("\\Storage Card\\", card_root);
         emu.mount_read_only_dir("\\SD Card\\Game\\", &extracted);
         emu.mount_read_only_dir("\\Storage Card\\Game\\", &extracted);
         summary_lines.push(format!(
@@ -388,23 +547,81 @@ fn run_game_to_completion(
     // auto-fire WM_QUIT after a fixed number of synthetic messages.
     emu.set_synthetic_message_budget(0);
 
-    let mut hook = SessionHook::new(Arc::clone(state), input_rx);
-    let run_result = emu.run_with_hook(&mut hook);
-    match run_result {
+    if let Some(guest_path) = guest_path {
+        emu.set_module_path(guest_path);
+        if let Some((directory, _)) = guest_path.rsplit_once('\\') {
+            emu.set_default_dir(&format!("{directory}\\"));
+        }
+    }
+    let kernel = &mut emu.process_mut().unwrap().state;
+    kernel.process_launch_enabled = true;
+    hook.pid = kernel.object_handles.process_id();
+    hook.launch_context = Some(LaunchContext {
+        library_root: library_root.to_path_buf(),
+        entry: entry.clone(),
+        card_root: card_root.to_path_buf(),
+    });
+    if let Some(startup) = startup.as_mut() {
+        if let Err(error) = emu.set_startup_command_line(&startup.command_line) {
+            startup.error = 8;
+            return (
+                format!("Cannot initialize child command line: {error:#}"),
+                0xc0000017,
+            );
+        }
+        if let Some(ack) = startup.ack.take() {
+            let _ = ack.send(Ok(()));
+        }
+        // Commit PROCESS_INFORMATION before any child instruction can execute.
+        while !startup.table.start_allowed() && !hook.stop_all.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if hook.stop_all.load(Ordering::Acquire) {
+            emu.process_mut().unwrap().state.should_stop = true;
+        }
+    }
+    let run_result = emu.run_with_hook(hook);
+    match &run_result {
         Ok(()) => summary_lines.push("Emulator exited cleanly.".to_string()),
         Err(e) => summary_lines.push(format!("Emulator stopped: {e:#}")),
     }
     emu.stop_audio();
+    if let Some(process) = emu.process() {
+        if let Err(e) = process.state.registry.flush() {
+            summary_lines.push(format!("Cannot save device registry: {e}"));
+            log::error!("Cannot save device registry: {e}");
+        }
+    }
 
     // Push one last framebuffer so the UI ends up showing whatever
     // the guest left on screen even if it stopped between frames.
     if let Some(p) = emu.process() {
         if !p.state.framebuffer.is_all_black() {
-            push_frame(state, FrameSnapshot::from_framebuffer(&p.state.framebuffer));
+            if hook.foreground.load(Ordering::Acquire) == hook.pid {
+                push_frame(
+                    &state,
+                    FrameSnapshot::from_framebuffer(&p.state.framebuffer),
+                );
+            }
         }
     }
 
-    summary_lines.join("\n")
+    let code = if run_result.is_ok() {
+        emu.process()
+            .and_then(|p| p.state.process_exit_code)
+            .unwrap_or(0)
+    } else {
+        0xc0000005
+    };
+    // RAMTEST's orphan waits for its parent while remaining alive itself.
+    // Refund private RAM and publish parent completion BEFORE joining children.
+    let table = emu.process().map(|p| p.state.object_handles.clone());
+    drop(emu);
+    if let Some(table) = table {
+        table.complete_process_exit(code);
+    }
+    hook.finish_children();
+    (summary_lines.join("\n"), code)
 }
 
 #[cfg(feature = "unicorn")]
@@ -436,7 +653,12 @@ pub(crate) fn push_frame(state: &Arc<SessionState>, frame: FrameSnapshot) {
 /// worker thread.
 struct SessionHook {
     state: Arc<SessionState>,
-    input_rx: Receiver<InputCommand>,
+    input_rx: Arc<Mutex<Receiver<InputCommand>>>,
+    stop_all: Arc<AtomicBool>,
+    foreground: Arc<AtomicU32>,
+    pid: u32,
+    children: Vec<ChildJob>,
+    launch_context: Option<LaunchContext>,
     last_frame: u64,
     input_disconnected: bool,
     last_emit_at: Option<Instant>,
@@ -445,10 +667,234 @@ struct SessionHook {
 }
 
 impl SessionHook {
+    fn run_pending_child(&mut self, state: &mut KernelState) {
+        let Some(request) = state.pending_process_launch.take() else {
+            return;
+        };
+        let context = self.launch_context.clone();
+        let relative = context.as_ref().and_then(|context| {
+            let child = request.executable.canonicalize().ok()?;
+            // CreateProcess uses a path already resolved through the guest VFS.
+            // SDCreateProcess keeps its validated foreground card restriction.
+            if request.concurrent {
+                return Some(child);
+            }
+            let root = context.card_root.canonicalize().ok()?;
+            if !child.starts_with(root) {
+                return None;
+            }
+            let game_dir = context
+                .library_root
+                .join(context.entry.relative_dir())
+                .canonicalize()
+                .ok()?;
+            child.strip_prefix(game_dir).ok().map(PathBuf::from)
+        });
+        if request.concurrent {
+            let result = if let (Some(context), Some(relative)) = (context, relative) {
+                let mut child_game = context.entry.clone();
+                child_game.executable = relative;
+                let handle_context = state.child_handle_context(request.process_handle).unwrap();
+                let table = handle_context.table.clone();
+                let child_table = table.clone();
+                let parent_pid = self.pid;
+                let foreground = self.foreground.clone();
+                let mut child_hook = self.child_hook();
+                let ram = state.memory_division.clone();
+                let command_line = request.command_line.clone();
+                let guest_path = request.guest_path.clone();
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let startup = ProcessStartup {
+                    ack: Some(ready_tx),
+                    table: child_table.clone(),
+                    command_line,
+                    error: 193,
+                };
+                let spawned = std::thread::Builder::new()
+                    .name(format!("pockethle-process-{}", table.process_id()))
+                    .spawn(move || {
+                        let result = run_process(
+                            &context.library_root,
+                            &child_game,
+                            &context.card_root,
+                            Some(&guest_path),
+                            ram,
+                            Some(handle_context),
+                            Some(startup),
+                            &mut child_hook,
+                        );
+                        child_table.complete_process_exit(result.1);
+                        if child_table
+                            .exit_code(child_table.process_id(), Some(0))
+                            .is_none()
+                        {
+                            child_table.set_exit(Some(0), result.1);
+                        }
+                        child_table.mark_inactive();
+                        let next = child_table.focus_after_exit(parent_pid);
+                        let _ = foreground.compare_exchange(
+                            child_table.process_id(),
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        result
+                    });
+                match spawned {
+                    Ok(thread) => {
+                        self.children.push(ChildJob {
+                            table: table.clone(),
+                            thread,
+                        });
+                        match ready_rx.recv_timeout(Duration::from_secs(30)) {
+                            Ok(Ok(())) => {
+                                self.foreground.store(table.process_id(), Ordering::Release);
+                                Ok(request.process_handle)
+                            }
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => {
+                                table.terminate_remote_process(table.process_id(), 0xc0000001);
+                                table.allow_start();
+                                Err(1460)
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        table.set_exit(None, 0xc0000017);
+                        table.mark_inactive();
+                        Err(8)
+                    }
+                }
+            } else {
+                if let Some(table) = state.object_handles.child(request.process_handle) {
+                    table.mark_inactive();
+                }
+                Err(5)
+            };
+            state
+                .process_launch_results
+                .insert(request.call_key, result);
+            return;
+        }
+        let mut exit_code = 0xc0000135;
+        if let (Some(context), Some(relative)) = (context, relative) {
+            let mut child_game = context.entry.clone();
+            child_game.executable = relative;
+            state.audio.suspend_output();
+            let saved = pocket_core::suspend_host_session();
+            let mut child_hook = self.child_hook();
+            let child_pid = state
+                .object_handles
+                .child_id(request.process_handle)
+                .unwrap();
+            self.foreground.store(child_pid, Ordering::Release);
+            log::info!("parent suspended; entering child {}", request.guest_path);
+            let (outcome, code) = run_process(
+                &context.library_root,
+                &child_game,
+                &context.card_root,
+                Some(&request.guest_path),
+                state.memory_division.clone(),
+                state.child_handle_context(request.process_handle),
+                None,
+                &mut child_hook,
+            );
+            exit_code = code;
+            self.foreground.store(self.pid, Ordering::Release);
+            self.input_disconnected = child_hook.input_disconnected;
+
+            // run_process has dropped its child Emulator and its media first.
+            drop(saved);
+            state.audio.resume_output();
+            log::info!("child finished with code 0x{exit_code:08x}; resuming preserved parent");
+            if exit_code != 0 {
+                log::warn!("child outcome: {}", outcome);
+            }
+            self.last_frame = 0;
+            self.last_emit_at = None;
+            self.saw_non_black = false;
+            // Repaint the preserved parent frame even if its counter is static.
+            state.framebuffer.frame_counter = state.framebuffer.frame_counter.wrapping_add(1);
+            state.pending_input.clear();
+            state.pressed_keys.fill(false);
+            state.held_keys.clear();
+            state.key_repeat_next_ms = None;
+        } else {
+            log::warn!("child launch refused: path outside card or missing runner context");
+        }
+        if let Some(table) = state.object_handles.child(request.process_handle) {
+            table.complete_process_exit(exit_code);
+            table.set_exit(Some(0), exit_code);
+            table.mark_inactive();
+        }
+        state.sync_transferred_handles();
+        if let Some(child) = state.child_processes.get_mut(&request.process_handle) {
+            child.exit_code = Some(exit_code);
+        }
+        for handle in [request.process_handle, request.thread_handle] {
+            if let Some(mut event) = state.events.get_mut(&handle) {
+                event.signalled = true;
+            }
+        }
+    }
+
+    fn finish_children(&mut self) {
+        for job in self.children.drain(..) {
+            if !job.table.start_allowed() {
+                job.table
+                    .terminate_remote_process(job.table.process_id(), 0xc0000001);
+                job.table.allow_start();
+            }
+            if let Err(_) = job.thread.join() {
+                self.stop_all.store(true, Ordering::Release);
+            }
+        }
+    }
+    fn reap_children(&mut self) {
+        let mut index = 0;
+        while index < self.children.len() {
+            if self.children[index].thread.is_finished() {
+                let job = self.children.swap_remove(index);
+                if job.thread.join().is_err() {
+                    job.table.complete_process_exit(0xc0000005);
+                    job.table.set_exit(Some(0), 0xc0000005);
+                    job.table.mark_inactive();
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn child_hook(&self) -> Self {
+        let (_, input_rx) = channel();
+        let mut hook = Self::new(Arc::clone(&self.state), input_rx);
+        hook.input_rx = Arc::clone(&self.input_rx);
+        hook.stop_all = Arc::clone(&self.stop_all);
+        hook.foreground = Arc::clone(&self.foreground);
+        hook
+    }
+    fn take_input_receiver(&mut self) -> Receiver<InputCommand> {
+        let (_, replacement) = channel();
+        Arc::try_unwrap(std::mem::replace(
+            &mut self.input_rx,
+            Arc::new(Mutex::new(replacement)),
+        ))
+        .ok()
+        .expect("managed root owns its input receiver")
+        .into_inner()
+        .unwrap()
+    }
+
     fn new(state: Arc<SessionState>, input_rx: Receiver<InputCommand>) -> Self {
         Self {
+            stop_all: Arc::clone(&state.stop_all),
             state,
-            input_rx,
+            input_rx: Arc::new(Mutex::new(input_rx)),
+            foreground: Arc::new(AtomicU32::new(1)),
+            pid: 1,
+            children: Vec::new(),
+            launch_context: None,
             last_frame: 0,
             input_disconnected: false,
             last_emit_at: None,
@@ -461,10 +907,12 @@ impl SessionHook {
 impl FrameHook for SessionHook {
     fn on_frame(&mut self, kernel: &mut KernelState) -> FrameAction {
         // Drain any pending UI input into the kernel's queue.
-        let mut stop_requested = false;
-        if !self.input_disconnected {
+        self.reap_children();
+        let mut stop_requested = self.stop_all.load(Ordering::Acquire);
+        if !self.input_disconnected && self.foreground.load(Ordering::Acquire) == self.pid {
+            let input = self.input_rx.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                match self.input_rx.try_recv() {
+                match input.try_recv() {
                     Ok(InputCommand::Input(ev)) => kernel.pending_input.push_back(ev),
                     Ok(InputCommand::Stop) => stop_requested = true,
                     Err(TryRecvError::Empty) => break,
@@ -476,9 +924,23 @@ impl FrameHook for SessionHook {
             }
         }
 
+        stop_requested |= self.input_disconnected;
+        if stop_requested {
+            self.stop_all.store(true, Ordering::Release);
+        }
+        if !stop_requested {
+            self.run_pending_child(kernel);
+        }
+        stop_requested |= self.stop_all.load(Ordering::Acquire);
+
         // Stream a fresh framebuffer if the guest produced one.
+        if self.foreground.load(Ordering::Acquire) == self.pid {
+            if let Ok(mut slot) = self.state.audio.lock() {
+                *slot = Some(kernel.audio.tap());
+            }
+        }
         let counter = kernel.framebuffer.frame_counter;
-        if counter != self.last_frame {
+        if self.foreground.load(Ordering::Acquire) == self.pid && counter != self.last_frame {
             if kernel.framebuffer.is_all_black() && self.saw_non_black {
                 return if stop_requested {
                     kernel.should_stop = true;
@@ -489,14 +951,11 @@ impl FrameHook for SessionHook {
             }
             self.saw_non_black = !kernel.framebuffer.is_all_black();
             let now = Instant::now();
-            let interval = frame_push_interval(kernel.framebuffer.width, kernel.framebuffer.height);
-            let due = self
-                .last_emit_at
-                .map(|t| now.duration_since(t) >= interval)
-                .unwrap_or(true);
-            if due {
+            
+            // CHANGED: Implemented presentation_phase for correct frame timing
+            if let Some(phase) = presentation_phase(self.last_emit_at, now) {
                 self.last_frame = counter;
-                self.last_emit_at = Some(now);
+                self.last_emit_at = Some(phase);
                 let frame =
                     FrameSnapshot::from_framebuffer_into(&kernel.framebuffer, &mut self.scratch);
                 push_frame(&self.state, frame);
@@ -512,14 +971,26 @@ impl FrameHook for SessionHook {
     }
 }
 
+#[cfg(all(test, feature = "unicorn"))]
+#[path = "runner_tests.rs"]
+mod tests;
+
 #[cfg(test)]
-mod tests {
+mod presentation_clock_tests {
     use super::*;
 
     #[test]
-    fn wvga_frame_snapshots_are_capped_to_mobile_safe_rate() {
-        assert_eq!(frame_push_interval(480, 800), Duration::from_millis(33));
-        assert_eq!(frame_push_interval(800, 480), Duration::from_millis(33));
-        assert_eq!(frame_push_interval(240, 320), Duration::from_millis(16));
+    fn jitter_keeps_phase_and_pause_does_not_create_a_catchup_burst() {
+        let base = Instant::now();
+        let mut phase = None;
+        for ms in [0, 17, 33, 49, 66, 83, 99] {
+            phase = Some(presentation_phase(phase, base + Duration::from_millis(ms)).unwrap());
+        }
+        assert_eq!(phase.unwrap(), base + Duration::from_millis(96));
+        assert!(presentation_phase(phase, base + Duration::from_millis(100)).is_none());
+        let after_pause = base + Duration::from_millis(1001);
+        phase = presentation_phase(phase, after_pause);
+        assert!(phase.is_some());
+        assert!(presentation_phase(phase, after_pause).is_none());
     }
 }

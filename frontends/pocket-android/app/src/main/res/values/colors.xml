@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Existing colors -->
     <color name="primary">#3F51B5</color>
     <color name="primary_dark">#303F9F</color>
     <color name="accent">#FF4081</color>
@@ -8,4 +9,8 @@
     <color name="surface_dark">#1B1F24</color>
     <color name="grid_icon_bg">#EDEDF4</color>
     <color name="card_stroke">#1F000000</color>
+
+    <!-- New custom theme colors -->
+    <color name="bg_dark_grey">#1A1A1A</color>
+    <color name="fab_light_grey">#333333</color>
 </resources>

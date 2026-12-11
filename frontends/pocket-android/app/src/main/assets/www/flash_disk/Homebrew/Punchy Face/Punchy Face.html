@@ -1,0 +1,848 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Punchy Face</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            overflow: hidden;
+            font-family: 'Courier New', Courier, monospace;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            background: transparent;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+        }
+        #webcamVideo {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+<video id="webcamVideo" autoplay playsinline muted></video>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const webcamVideo = document.getElementById('webcamVideo');
+
+    const V_WIDTH = 320;
+    const V_HEIGHT = 240;
+    canvas.width = V_WIDTH;
+    canvas.height = V_HEIGHT;
+
+    // Offscreen canvases for the warped face + accumulating bruises
+    const faceCanvas = document.createElement('canvas');
+    faceCanvas.width = V_WIDTH;
+    faceCanvas.height = V_HEIGHT;
+    const faceCtx = faceCanvas.getContext('2d', { willReadFrequently: true });
+
+    const bruiseCanvas = document.createElement('canvas');
+    bruiseCanvas.width = V_WIDTH;
+    bruiseCanvas.height = V_HEIGHT;
+    const bruiseCtx = bruiseCanvas.getContext('2d');
+
+    // Game state: 'CAMERA' | 'PUNCH'
+    let gameState = 'CAMERA';
+    let nativeCameraActive = false;
+    let webcamActive = false;
+    let waitingForSnapshot = false;
+
+    let originalImageData = null;
+    let workingImageData = null;
+    let hitCount = 0;
+    let koMeter = 0;
+    let hitMap = []; // tracks recent hit positions to darken repeated hits into purple shiners
+
+    // Aim reticle
+    const aim = { x: 160, y: 112, speed: 3.2 };
+    const keys = {};
+
+    // Impact juice
+    let shakeTimer = 0;
+    let shakeX = 0;
+    let shakeY = 0;
+    let jiggleScaleX = 1;
+    let jiggleScaleY = 1;
+    let jiggleVelX = 0;
+    let jiggleVelY = 0;
+    let flashAlpha = 0;
+
+    // Particles & Comic Popups
+    let stars = [];
+    let popups = [];
+    const COMIC_WORDS = ['POW!', 'BAM!', 'WHACK!', 'BOOF!', 'SMACK!', 'OOF!'];
+
+    // Spring-loaded Boxing Gloves (Red Left = L, Blue Right = R)
+    const gloves = {
+        left: {
+            side: 'left',
+            color: '#E52521',
+            highlight: '#FF6B6B',
+            shadow: '#8E0E0B',
+            baseX: 46,
+            baseY: 238,
+            idleX: 54,
+            idleY: 196,
+            targetX: 140,
+            targetY: 110,
+            progress: 0, // 0 = idle, 1 = impact
+            phase: 'IDLE', // 'IDLE' | 'EXTEND' | 'RETRACT'
+            dirX: 1
+        },
+        right: {
+            side: 'right',
+            color: '#1E88E5',
+            highlight: '#64B5F6',
+            shadow: '#0D47A1',
+            baseX: 274,
+            baseY: 238,
+            idleX: 266,
+            idleY: 196,
+            targetX: 180,
+            targetY: 110,
+            progress: 0,
+            phase: 'IDLE',
+            dirX: -1
+        }
+    };
+
+    // --- WEB AUDIO SYNTHESIZER (Zero external audio files needed) ---
+    let audioCtx = null;
+    function ensureAudio() {
+        if (!audioCtx) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (AC) audioCtx = new AC();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+        }
+    }
+
+    function playSound(type) {
+        try {
+            ensureAudio();
+            if (!audioCtx) return;
+            const now = audioCtx.currentTime;
+
+            if (type === 'spring') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'triangle';
+                osc.frequency.setValueAtTime(160, now);
+                osc.frequency.exponentialRampToValueAtTime(520, now + 0.08);
+                gain.gain.setValueAtTime(0.18, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.09);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now);
+                osc.stop(now + 0.09);
+            } else if (type === 'punch') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(150, now);
+                osc.frequency.exponentialRampToValueAtTime(36, now + 0.14);
+                gain.gain.setValueAtTime(0.55, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.15);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now);
+                osc.stop(now + 0.15);
+
+                const bufSize = audioCtx.sampleRate * 0.08;
+                const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+                const data = buf.getChannelData(0);
+                for (let i = 0; i < bufSize; i++) {
+                    data[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+                }
+                const noise = audioCtx.createBufferSource();
+                noise.buffer = buf;
+                const nGain = audioCtx.createGain();
+                nGain.gain.setValueAtTime(0.35, now);
+                nGain.gain.exponentialRampToValueAtTime(0.01, now + 0.08);
+                noise.connect(nGain);
+                nGain.connect(audioCtx.destination);
+                noise.start(now);
+            } else if (type === 'snap') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(900, now);
+                osc.frequency.exponentialRampToValueAtTime(220, now + 0.06);
+                gain.gain.setValueAtTime(0.2, now);
+                gain.gain.exponentialRampToValueAtTime(0.01, now + 0.07);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now);
+                osc.stop(now + 0.07);
+            } else if (type === 'bell') {
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(1046, now);
+                gain.gain.setValueAtTime(0.3, now);
+                gain.gain.exponentialRampToValueAtTime(0.005, now + 0.55);
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now);
+                osc.stop(now + 0.55);
+            }
+        } catch (e) {}
+    }
+
+    // --- CAMERA START / STOP / SNAPSHOT ---
+    function startCameraMode() {
+        gameState = 'CAMERA';
+        waitingForSnapshot = false;
+        document.documentElement.style.backgroundColor = 'transparent';
+        document.body.style.backgroundColor = 'transparent';
+
+        if (window.NativeBridge && typeof window.NativeBridge.startCamera === 'function') {
+            nativeCameraActive = true;
+            window.NativeBridge.startCamera();
+        } else if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 320, height: 240 } })
+                .then(stream => {
+                    webcamVideo.srcObject = stream;
+                    webcamActive = true;
+                })
+                .catch(() => {
+                    webcamActive = false;
+                });
+        }
+    }
+
+    function stopCameraHardware() {
+        if (nativeCameraActive && window.NativeBridge && typeof window.NativeBridge.stopCamera === 'function') {
+            window.NativeBridge.stopCamera();
+            nativeCameraActive = false;
+        }
+        if (webcamActive && webcamVideo.srcObject) {
+            webcamVideo.srcObject.getTracks().forEach(t => t.stop());
+            webcamVideo.srcObject = null;
+            webcamActive = false;
+        }
+    }
+
+    function triggerSnapshot() {
+        if (waitingForSnapshot) return;
+        playSound('snap');
+        flashAlpha = 1.0;
+
+        if (nativeCameraActive && window.NativeBridge && typeof window.NativeBridge.captureCameraBase64 === 'function') {
+            waitingForSnapshot = true;
+            window.NativeBridge.captureCameraBase64();
+        } else if (webcamActive && webcamVideo.readyState >= 2) {
+            faceCtx.save();
+            faceCtx.translate(V_WIDTH, 0);
+            faceCtx.scale(-1, 1);
+            faceCtx.drawImage(webcamVideo, 0, 0, V_WIDTH, V_HEIGHT);
+            faceCtx.restore();
+            enterPunchMode();
+        } else {
+            drawDemoFace();
+            enterPunchMode();
+        }
+    }
+
+    window.onCameraFrameCaptured = function(dataUrl) {
+        waitingForSnapshot = false;
+        if (!dataUrl) {
+            drawDemoFace();
+            enterPunchMode();
+            return;
+        }
+        const img = new Image();
+        img.onload = () => {
+            faceCtx.clearRect(0, 0, V_WIDTH, V_HEIGHT);
+            const scale = Math.max(V_WIDTH / img.width, V_HEIGHT / img.height);
+            const dw = img.width * scale;
+            const dh = img.height * scale;
+            faceCtx.drawImage(img, (V_WIDTH - dw) / 2, (V_HEIGHT - dh) / 2, dw, dh);
+            enterPunchMode();
+        };
+        img.onerror = () => {
+            drawDemoFace();
+            enterPunchMode();
+        };
+        img.src = dataUrl;
+    };
+
+    function drawDemoFace() {
+        const g = faceCtx.createLinearGradient(0, 0, 0, V_HEIGHT);
+        g.addColorStop(0, '#3a4a6b');
+        g.addColorStop(1, '#1c2333');
+        faceCtx.fillStyle = g;
+        faceCtx.fillRect(0, 0, V_WIDTH, V_HEIGHT);
+
+        faceCtx.fillStyle = '#2d8cff';
+        faceCtx.beginPath();
+        faceCtx.ellipse(160, 245, 95, 45, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+
+        faceCtx.fillStyle = '#e8b48a';
+        faceCtx.fillRect(140, 185, 40, 35);
+
+        faceCtx.fillStyle = '#f2c199';
+        faceCtx.beginPath();
+        faceCtx.ellipse(94, 122, 13, 20, 0, 0, Math.PI * 2);
+        faceCtx.ellipse(226, 122, 13, 20, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+
+        const skin = faceCtx.createRadialGradient(148, 95, 15, 160, 120, 82);
+        skin.addColorStop(0, '#ffe0bd');
+        skin.addColorStop(1, '#e0a578');
+        faceCtx.fillStyle = skin;
+        faceCtx.beginPath();
+        faceCtx.ellipse(160, 120, 68, 82, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+
+        faceCtx.fillStyle = '#3b2416';
+        faceCtx.beginPath();
+        faceCtx.ellipse(160, 58, 66, 32, 0, Math.PI, Math.PI * 2);
+        faceCtx.fill();
+        faceCtx.beginPath();
+        faceCtx.arc(125, 56, 22, 0, Math.PI * 2);
+        faceCtx.arc(160, 48, 26, 0, Math.PI * 2);
+        faceCtx.arc(195, 56, 22, 0, Math.PI * 2);
+        faceCtx.fill();
+
+        faceCtx.strokeStyle = '#3b2416';
+        faceCtx.lineWidth = 4;
+        faceCtx.lineCap = 'round';
+        faceCtx.beginPath();
+        faceCtx.moveTo(118, 94); faceCtx.quadraticCurveTo(134, 88, 148, 95);
+        faceCtx.moveTo(172, 95); faceCtx.quadraticCurveTo(186, 88, 202, 94);
+        faceCtx.stroke();
+
+        faceCtx.fillStyle = '#FFFFFF';
+        faceCtx.beginPath();
+        faceCtx.ellipse(134, 110, 13, 9, 0, 0, Math.PI * 2);
+        faceCtx.ellipse(186, 110, 13, 9, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+        faceCtx.fillStyle = '#2b4c7e';
+        faceCtx.beginPath();
+        faceCtx.arc(135, 110, 5, 0, Math.PI * 2);
+        faceCtx.arc(185, 110, 5, 0, Math.PI * 2);
+        faceCtx.fill();
+        faceCtx.fillStyle = '#000';
+        faceCtx.beginPath();
+        faceCtx.arc(135, 110, 2.5, 0, Math.PI * 2);
+        faceCtx.arc(185, 110, 2.5, 0, Math.PI * 2);
+        faceCtx.fill();
+
+        faceCtx.strokeStyle = '#b97b52';
+        faceCtx.lineWidth = 2.5;
+        faceCtx.beginPath();
+        faceCtx.moveTo(160, 108);
+        faceCtx.lineTo(154, 134);
+        faceCtx.quadraticCurveTo(160, 140, 167, 134);
+        faceCtx.stroke();
+
+        faceCtx.fillStyle = '#c95b5b';
+        faceCtx.beginPath();
+        faceCtx.ellipse(160, 162, 22, 9, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+        faceCtx.fillStyle = '#ffffff';
+        faceCtx.beginPath();
+        faceCtx.ellipse(160, 161, 17, 4, 0, 0, Math.PI * 2);
+        faceCtx.fill();
+    }
+
+    function enterPunchMode() {
+        stopCameraHardware();
+        document.documentElement.style.backgroundColor = '#111111';
+        document.body.style.backgroundColor = '#111111';
+        gameState = 'PUNCH';
+        originalImageData = faceCtx.getImageData(0, 0, V_WIDTH, V_HEIGHT);
+        workingImageData = new ImageData(
+            new Uint8ClampedArray(originalImageData.data),
+            V_WIDTH,
+            V_HEIGHT
+        );
+        bruiseCtx.clearRect(0, 0, V_WIDTH, V_HEIGHT);
+        hitCount = 0;
+        koMeter = 0;
+        hitMap = [];
+        aim.x = 160;
+        aim.y = 115;
+        playSound('bell');
+    }
+
+    function healFace() {
+        if (!originalImageData) return;
+        workingImageData = new ImageData(
+            new Uint8ClampedArray(originalImageData.data),
+            V_WIDTH,
+            V_HEIGHT
+        );
+        faceCtx.putImageData(workingImageData, 0, 0);
+        bruiseCtx.clearRect(0, 0, V_WIDTH, V_HEIGHT);
+        hitCount = 0;
+        koMeter = 0;
+        hitMap = [];
+        popups.push({ text: 'HEALED!', x: 160, y: 120, life: 30, color: '#4CAF50' });
+    }
+
+    function applyPunchWarp(cx, cy, dirX) {
+        if (!workingImageData) return;
+
+        const radius = 34;
+        const bulgeStrength = 0.52;
+        const pushAmount = 7.5 * dirX;
+
+        const src = new Uint8ClampedArray(workingImageData.data);
+        const dst = workingImageData.data;
+
+        const minX = Math.max(0, Math.floor(cx - radius));
+        const maxX = Math.min(V_WIDTH - 1, Math.ceil(cx + radius));
+        const minY = Math.max(0, Math.floor(cy - radius));
+        const maxY = Math.min(V_HEIGHT - 1, Math.ceil(cy + radius));
+
+        for (let y = minY; y <= maxY; y++) {
+            const dy = y - cy;
+            for (let x = minX; x <= maxX; x++) {
+                const dx = x - cx;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+                if (dist >= radius) continue;
+
+                const norm = dist / radius;
+                const falloff = (1 - norm * norm);
+                const smooth = falloff * falloff;
+
+                const scale = 1 - bulgeStrength * smooth;
+                const sx = cx + dx * scale - pushAmount * smooth;
+                const sy = cy + dy * scale - 2.0 * smooth;
+
+                const x0 = Math.max(0, Math.min(V_WIDTH - 2, Math.floor(sx)));
+                const y0 = Math.max(0, Math.min(V_HEIGHT - 2, Math.floor(sy)));
+                const fx = Math.max(0, Math.min(1, sx - x0));
+                const fy = Math.max(0, Math.min(1, sy - y0));
+
+                const idx00 = (y0 * V_WIDTH + x0) * 4;
+                const idx10 = idx00 + 4;
+                const idx01 = idx00 + V_WIDTH * 4;
+                const idx11 = idx01 + 4;
+                const outIdx = (y * V_WIDTH + x) * 4;
+
+                for (let c = 0; c < 3; c++) {
+                    const top = src[idx00 + c] * (1 - fx) + src[idx10 + c] * fx;
+                    const bot = src[idx01 + c] * (1 - fx) + src[idx11 + c] * fx;
+                    dst[outIdx + c] = top * (1 - fy) + bot * fy;
+                }
+                dst[outIdx + 3] = 255;
+            }
+        }
+
+        faceCtx.putImageData(workingImageData, 0, 0);
+
+        let nearbyHits = 0;
+        for (const h of hitMap) {
+            const d = Math.hypot(h.x - cx, h.y - cy);
+            if (d < 28) nearbyHits++;
+        }
+        hitMap.push({ x: cx, y: cy });
+
+        bruiseCtx.save();
+        const grad = bruiseCtx.createRadialGradient(cx, cy, 3, cx, cy, 26);
+        if (nearbyHits >= 1) {
+            grad.addColorStop(0, 'rgba(55, 22, 82, 0.42)');
+            grad.addColorStop(0.55, 'rgba(135, 35, 75, 0.25)');
+            grad.addColorStop(1, 'rgba(180, 40, 50, 0)');
+        } else {
+            grad.addColorStop(0, 'rgba(220, 40, 55, 0.34)');
+            grad.addColorStop(0.6, 'rgba(235, 75, 70, 0.16)');
+            grad.addColorStop(1, 'rgba(235, 75, 70, 0)');
+        }
+        bruiseCtx.fillStyle = grad;
+        bruiseCtx.beginPath();
+        bruiseCtx.arc(cx, cy, 26, 0, Math.PI * 2);
+        bruiseCtx.fill();
+        bruiseCtx.restore();
+    }
+
+    function fireGlove(side) {
+        if (gameState !== 'PUNCH') return;
+        const g = gloves[side];
+        if (g.phase !== 'IDLE') return;
+
+        g.targetX = aim.x;
+        g.targetY = aim.y;
+        g.phase = 'EXTEND';
+        g.progress = 0;
+        playSound('spring');
+    }
+
+    function onGloveImpact(g) {
+        hitCount++;
+        koMeter = Math.min(100, koMeter + 10);
+        playSound('punch');
+
+        applyPunchWarp(g.targetX, g.targetY, g.dirX);
+
+        shakeTimer = 10;
+        jiggleVelX = g.dirX * 0.12;
+        jiggleVelY = -0.10;
+
+        const word = koMeter >= 100 && hitCount % 10 === 0
+            ? 'K.O.!!'
+            : COMIC_WORDS[Math.floor(Math.random() * COMIC_WORDS.length)];
+        popups.push({
+            text: word,
+            x: Math.max(40, Math.min(V_WIDTH - 40, g.targetX)),
+            y: Math.max(30, g.targetY - 12),
+            life: 28,
+            color: g.side === 'left' ? '#FFEB3B' : '#00E5FF'
+        });
+
+        for (let i = 0; i < 8; i++) {
+            const ang = (Math.PI * 2 * i) / 8 + Math.random() * 0.4;
+            const spd = 1.6 + Math.random() * 2.4;
+            stars.push({
+                x: g.targetX,
+                y: g.targetY,
+                vx: Math.cos(ang) * spd,
+                vy: Math.sin(ang) * spd - 0.8,
+                life: 20 + Math.random() * 14,
+                color: i % 2 === 0 ? '#FFE600' : '#FFFFFF'
+            });
+        }
+    }
+
+    // --- CONTROLS (GIZMONDO HARDWARE KEYS + KEYBOARD + TOUCH) ---
+    window.addEventListener('keydown', (e) => {
+        keys[e.key] = true;
+        ensureAudio();
+
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            stopCameraHardware();
+            window.location.href = 'file:///android_asset/www/index.html';
+            return;
+        }
+
+        if (gameState === 'CAMERA') {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                triggerSnapshot();
+            } else if (e.key === 'PageDown' || e.key === 't' || e.key === 'T') {
+                e.preventDefault();
+                drawDemoFace();
+                enterPunchMode();
+            }
+            return;
+        }
+
+        // PUNCH MODE CONTROLS
+        if (e.key === 'F1' || e.key === 'Tab' || e.key === 'q' || e.key === 'Q') {
+            e.preventDefault();
+            fireGlove('left');
+        } else if (e.key === 'F2' || e.key === 'e' || e.key === 'E') {
+            e.preventDefault();
+            fireGlove('right');
+        } else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            // Jab one fist based on which side of the screen the reticle is on
+            fireGlove(aim.x < V_WIDTH / 2 ? 'left' : 'right');
+        } else if (e.key === 'PageUp' || e.key === 'r' || e.key === 'R') {
+            e.preventDefault();
+            healFace();
+        } else if (e.key === 'PageDown' || e.key === 't' || e.key === 'T') {
+            e.preventDefault();
+            startCameraMode();
+        }
+    });
+
+    window.addEventListener('keyup', (e) => {
+        keys[e.key] = false;
+    });
+
+    // Tap screen directly to aim & punch (or snap photo in camera mode)
+    canvas.addEventListener('pointerdown', (e) => {
+        ensureAudio();
+
+        // Ignore synthetic (1, 1) audio-unlock touch injected by GameActivity on Play button
+        if (e.clientX <= 2 && e.clientY <= 2) return;
+
+        const rect = canvas.getBoundingClientRect();
+        const tx = ((e.clientX - rect.left) / rect.width) * V_WIDTH;
+        const ty = ((e.clientY - rect.top) / rect.height) * V_HEIGHT;
+
+        if (gameState === 'CAMERA') {
+            triggerSnapshot();
+        } else {
+            aim.x = Math.max(24, Math.min(V_WIDTH - 24, tx));
+            aim.y = Math.max(24, Math.min(V_HEIGHT - 24, ty));
+            fireGlove(tx < V_WIDTH / 2 ? 'left' : 'right');
+        }
+    });
+
+    function drawScissorGlove(g) {
+        const t = g.progress;
+        const gx = g.idleX + (g.targetX - g.idleX) * t;
+        const gy = g.idleY + (g.targetY - g.idleY) * t;
+        const scale = 0.85 + t * 0.45;
+
+        const dx = gx - g.baseX;
+        const dy = gy - g.baseY;
+        const len = Math.hypot(dx, dy);
+        const ang = Math.atan2(dy, dx);
+        const segments = 4;
+
+        ctx.save();
+        ctx.translate(g.baseX, g.baseY);
+        ctx.rotate(ang);
+
+        const segLen = len / segments;
+        const halfW = Math.max(5, 13 - t * 6);
+        ctx.strokeStyle = '#333333';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        for (let i = 0; i < segments; i++) {
+            const x0 = i * segLen;
+            const x1 = (i + 1) * segLen;
+            ctx.moveTo(x0, -halfW); ctx.lineTo(x1, halfW);
+            ctx.moveTo(x0, halfW);  ctx.lineTo(x1, -halfW);
+        }
+        ctx.stroke();
+
+        ctx.strokeStyle = '#C0C8D0';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let i = 0; i < segments; i++) {
+            const x0 = i * segLen;
+            const x1 = (i + 1) * segLen;
+            ctx.moveTo(x0, -halfW); ctx.lineTo(x1, halfW);
+            ctx.moveTo(x0, halfW);  ctx.lineTo(x1, -halfW);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(g.baseX, g.baseY);
+        ctx.fillStyle = g.color;
+        ctx.fillRect(-16, -20, 32, 22);
+        ctx.fillStyle = '#FFEB3B';
+        ctx.font = 'bold 11px "Courier New"';
+        ctx.textAlign = 'center';
+        ctx.fillText('★', 0, -6);
+        ctx.restore();
+
+        ctx.save();
+        ctx.translate(gx, gy);
+        ctx.scale(scale * (g.side === 'left' ? 1 : -1), scale);
+        ctx.rotate(-0.25 + t * 0.2);
+
+        ctx.fillStyle = g.shadow;
+        ctx.fillRect(-11, 10, 22, 10);
+
+        const grad = ctx.createRadialGradient(-6, -8, 3, 0, 0, 24);
+        grad.addColorStop(0, g.highlight);
+        grad.addColorStop(0.55, g.color);
+        grad.addColorStop(1, g.shadow);
+
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.ellipse(0, -2, 20, 17, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#111';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.fillStyle = g.color;
+        ctx.beginPath();
+        ctx.ellipse(15, 2, 7, 10, 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(255,255,255,0.45)';
+        ctx.beginPath();
+        ctx.ellipse(-7, -9, 6, 3.5, -0.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+    }
+
+    function update() {
+        if (gameState === 'PUNCH') {
+            if (keys['ArrowLeft'])  aim.x = Math.max(24, aim.x - aim.speed);
+            if (keys['ArrowRight']) aim.x = Math.min(V_WIDTH - 24, aim.x + aim.speed);
+            if (keys['ArrowUp'])    aim.y = Math.max(24, aim.y - aim.speed);
+            if (keys['ArrowDown'])  aim.y = Math.min(V_HEIGHT - 24, aim.y + aim.speed);
+
+            ['left', 'right'].forEach(side => {
+                const g = gloves[side];
+                if (g.phase === 'EXTEND') {
+                    g.progress += 0.24;
+                    if (g.progress >= 1) {
+                        g.progress = 1;
+                        g.phase = 'RETRACT';
+                        onGloveImpact(g);
+                    }
+                } else if (g.phase === 'RETRACT') {
+                    g.progress -= 0.12;
+                    if (g.progress <= 0) {
+                        g.progress = 0;
+                        g.phase = 'IDLE';
+                    }
+                }
+            });
+
+            jiggleVelX += (1 - jiggleScaleX) * 0.25;
+            jiggleVelY += (1 - jiggleScaleY) * 0.25;
+            jiggleVelX *= 0.72;
+            jiggleVelY *= 0.72;
+            jiggleScaleX += jiggleVelX;
+            jiggleScaleY += jiggleVelY;
+
+            if (shakeTimer > 0) {
+                shakeTimer--;
+                shakeX = (Math.random() - 0.5) * shakeTimer * 1.1;
+                shakeY = (Math.random() - 0.5) * shakeTimer * 1.1;
+            } else {
+                shakeX = 0;
+                shakeY = 0;
+            }
+        }
+
+        if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - 0.08);
+
+        for (let i = stars.length - 1; i >= 0; i--) {
+            const s = stars[i];
+            s.x += s.vx;
+            s.y += s.vy;
+            s.vy += 0.12;
+            s.life--;
+            if (s.life <= 0) stars.splice(i, 1);
+        }
+
+        for (let i = popups.length - 1; i >= 0; i--) {
+            const p = popups[i];
+            p.y -= 0.7;
+            p.life--;
+            if (p.life <= 0) popups.splice(i, 1);
+        }
+    }
+
+    function draw() {
+        ctx.clearRect(0, 0, V_WIDTH, V_HEIGHT);
+
+        if (gameState === 'CAMERA') {
+            if (webcamActive && webcamVideo.readyState >= 2) {
+                ctx.save();
+                ctx.translate(V_WIDTH, 0);
+                ctx.scale(-1, 1);
+                ctx.drawImage(webcamVideo, 0, 0, V_WIDTH, V_HEIGHT);
+                ctx.restore();
+            } else if (!nativeCameraActive) {
+                ctx.fillStyle = '#181A20';
+                ctx.fillRect(0, 0, V_WIDTH, V_HEIGHT);
+            }
+
+            ctx.strokeStyle = 'rgba(255, 235, 59, 0.85)';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.ellipse(160, 114, 58, 74, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+            ctx.fillRect(0, 0, V_WIDTH, 24);
+            ctx.fillStyle = '#FFEB3B';
+            ctx.font = 'bold 12px "Courier New"';
+            ctx.textAlign = 'center';
+            ctx.fillText('PUNCHY FACE - LINE UP YOUR MUG!', V_WIDTH / 2, 16);
+
+            drawScissorGlove(gloves.left);
+            drawScissorGlove(gloves.right);
+
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+            ctx.fillRect(0, V_HEIGHT - 22, V_WIDTH, 22);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = 'bold 9px "Courier New"';
+            ctx.fillText('[PLAY] SNAP PHOTO   [>>] DEMO FACE   [STOP] EXIT', V_WIDTH / 2, V_HEIGHT - 8);
+        } else {
+            ctx.save();
+            ctx.translate(V_WIDTH / 2 + shakeX, V_HEIGHT / 2 + shakeY);
+            ctx.scale(jiggleScaleX, jiggleScaleY);
+            ctx.drawImage(faceCanvas, -V_WIDTH / 2, -V_HEIGHT / 2);
+            ctx.drawImage(bruiseCanvas, -V_WIDTH / 2, -V_HEIGHT / 2);
+            ctx.restore();
+
+            ctx.save();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(aim.x, aim.y, 10, 0, Math.PI * 2);
+            ctx.moveTo(aim.x - 14, aim.y); ctx.lineTo(aim.x - 6, aim.y);
+            ctx.moveTo(aim.x + 6, aim.y);  ctx.lineTo(aim.x + 14, aim.y);
+            ctx.moveTo(aim.x, aim.y - 14); ctx.lineTo(aim.x, aim.y - 6);
+            ctx.moveTo(aim.x, aim.y + 6);  ctx.lineTo(aim.x, aim.y + 14);
+            ctx.stroke();
+            ctx.fillStyle = '#FF3B30';
+            ctx.beginPath();
+            ctx.arc(aim.x, aim.y, 2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+
+            drawScissorGlove(gloves.left);
+            drawScissorGlove(gloves.right);
+
+            stars.forEach(s => {
+                ctx.fillStyle = s.color;
+                ctx.font = 'bold 11px "Courier New"';
+                ctx.textAlign = 'center';
+                ctx.fillText('★', s.x, s.y);
+            });
+
+            popups.forEach(p => {
+                ctx.font = 'bold 15px "Courier New"';
+                ctx.textAlign = 'center';
+                ctx.strokeStyle = '#000000';
+                ctx.lineWidth = 3;
+                ctx.strokeText(p.text, p.x, p.y);
+                ctx.fillStyle = p.color;
+                ctx.fillText(p.text, p.x, p.y);
+            });
+
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+            ctx.fillRect(0, 0, V_WIDTH, 18);
+            ctx.fillStyle = '#FFEB3B';
+            ctx.font = 'bold 10px "Courier New"';
+            ctx.textAlign = 'left';
+            ctx.fillText('HITS: ' + hitCount, 8, 12);
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText('[L/R/PLAY] PUNCH  [<<] HEAL  [>>] CAM', V_WIDTH - 8, 12);
+        }
+
+        if (flashAlpha > 0) {
+            ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha})`;
+            ctx.fillRect(0, 0, V_WIDTH, V_HEIGHT);
+        }
+    }
+
+    function loop() {
+        update();
+        draw();
+        requestAnimationFrame(loop);
+    }
+
+    startCameraMode();
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>

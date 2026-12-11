@@ -1,5 +1,108 @@
 # PocketHLE — architecture reference for coding agents
 
+## Gizmondo VIB1 / NLED vibration bridge
+
+The SDK Vibrator and RingToneControl examples use VIB1: and NLED count (0),
+supports (1), settings (2) IOCTLs. COREDLL NLedGetDeviceInfo/NLedSetDevice share
+that same service. There is one virtual motor, LedNum 0. Settings are seven
+32-bit fields (28 bytes); blink times are microseconds, converted upward to
+Android's millisecond resolution. The count structure is 4 bytes, supports 28.
+Modes are off, continuous on and blink, with meta cycles. Oversized meta patterns
+(>1024 on cycles) return ERROR_NOT_SUPPORTED; malformed inputs return 87.
+Off/on do not require initialization of the blink-only fields. No intensity
+field exists in this ABI. Android uses amplitude 128/255 when supported, otherwise
+native fixed power on API24+; do not claim uniform physical strength across phones.
+
+VfsShared owns the Service; shared opens/leases support process duplication and
+access checks. Closing VIB1 MUST NOT cancel the motor: the SDK closes it before
+Sleep and reopens it to stop. Stop releases the native Motor immediately; last
+shared-device teardown also cancels and releases it. Failed first activation
+releases its newly opened native motor. The JNI bridge retains only JavaVM and
+GlobalRef to NativeBridge, never an Activity. Local JNI array references are scoped.
+VibrationHost retains application-derived Vibrator only, bounded session waveforms
+and no worker/timer thread. Android pause cancels output; resume restores the latest
+requested state. closeAll gates late native calls, clears waveforms and cancels;
+initialize reopens the gate for the next game, without reusing old session IDs.
+Virtual-button feedback is skipped while a game waveform is active so it cannot
+replace an indefinitely repeating game vibration. Hardware absence and native
+failures return real LastError (50/5/21), not false success. Successful APIs preserve
+LastError. Windows currently has a virtual NLED state, no physical motor backend.
+
+Rust regressions cover ABI, sharing/duplication, LastError, output sizes, waveform
+conversion and 100 activation/stop releases including failed starts and teardown.
+The actual Android host source is compiled against Android14 APIs and exercised
+on JVM against fake Android services for amplitude fallback, legacy API24, errors,
+pause/resume, stop and stale IDs. These are not physical Android vibration tests.
+VIBTEST is a freestanding ARM PE built without proprietary SDK code. Import its
+ZIP to hear/feel a short continuous buzz, regular pulses, then paired pulses;
+check VIBTEST.TXT and verify that Home/pause and Exit stop the motor.
+
+## WinINet HTTP/HTTPS host bridge
+
+The nine WinINet imports used by Colors are implemented in `wininet.rs`.
+`KernelState.internet` owns process-local sessions, connections and requests;
+closing a parent recursively cancels its requests. These are InternetCloseHandle
+objects, not VFS CloseHandle objects. Dynamic wininet.dll exports have their own
+module handle. Guest blocking calls retry through scheduler deadlines, retaining
+one pending upload per (thread, thunk, SP). A retry MUST NOT duplicate the POST.
+QueryInfoW lengths are bytes; successful strings exclude the final UTF-16 NUL.
+HTTP error status is still a successful transport response. Empty pending data
+is not EOF. Response buffers are capped at 64 KiB; uploads at 8 MiB, request
+handles at 64/process. Unsupported FTP, guest async callbacks, SYSTEMTIME queries
+and certificate-bypass flags report real errors, never fake success.
+
+Windows uses async WinHTTP with per-session cookies. Only the worker closes
+request handles after an initiating API call returns. Callback context owns body,
+read buffer and parent native handles until HANDLE_CLOSING (last callback), even
+when canceled mid-request. Closing a transfer wakes bounded-stream backpressure;
+callback waits observe cancellation within 100 ms. Native timeouts are 30 seconds.
+Android uses HttpURLConnection workers, bounded ring buffers and per-session
+CookieManager. JNI transfers retain their session until request close; closing
+wakes a blocked producer and schedules native disconnect without blocking the
+emulator thread. INTERNET permission and legacy cleartext HTTP are required;
+HTTPS retains platform certificate/hostname verification. No trust-all callback.
+Original game servers are separate external dependencies; implementing the ABI
+does not guarantee that historical services still exist. NETTEST ARM checks all
+nine dynamic exports and real-host HTTP/HTTPS. The local validation transport
+checks ARM ABI + loopback streaming/POST, and does not validate native TLS.
+
+## GPS1 host location bridge
+
+`gps::Service` belongs to the shared VFS device context, not to a single CPU.
+The permission gate defaults off (`gps_enabled`). Open descriptions retain an
+Arc capture and sharing lease through cross-process duplication; the service
+retains only a Weak device reference. Last close/close_all releases the capture.
+ReadFile requires the exact SDK packed LATEST_GPS_DATA size (180 bytes), with
+unaligned little-endian fields and 32-bit BOOL. Latitude/longitude are degrees
+×10^7; altitude, speed, course and errors use two decimal places. Timestamp uses
+the documented 1972 UTC epoch; GPS week/time include the historical GPS–UTC leap
+offset through the last leap second in 2017. No-fix snapshots have timestamp and
+validation zero, with unknown errors UINT32_MAX. Old host fixes lose validation
+after 30 seconds. Host position validity maps to FixValidated for game compatibility
+(Colors checks it); this is not a claim of SiRF four-satellite validation. Satellite
+counts and arrays remain zero, since generic host location does not expose them.
+Only known MSL altitude is returned; ellipsoid altitude is not relabeled MSL.
+
+Windows uses Geolocator events on an MTA with a single latest-position mailbox.
+Consent preparation MUST run on the desktop UI thread while foregrounded;
+`spawn_run` and enabled-option UI updates prepare it before the guest worker.
+Capture Drop signals the worker, which removes both event subscriptions. Event
+closures retain only Weak mailboxes. Missing permission/service/position is never
+turned into a synthetic location. Android uses foreground LocationManager
+subscriptions (fine GPS plus network fallback, or coarse network), application
+context only, one HandlerThread and one latest packet per session. pause removes
+updates; resume restarts live sessions; close/closeAll remove updates permanently.
+Coarse and fine permissions must be requested together for precise Android12+
+location. Prefer a recent more accurate GPS update over a worse network update.
+
+The current GPS scope is CreateFile/ReadFile/CloseHandle/duplication and native
+location; geofencing, SiRF/APM and undocumented version IOCTLs explicitly return
+50 rather than pretending success. No host clock changes or GNS notifications.
+GPSTEST ARM checks the binary ABI, errors and repeated open/close separately
+from native fix availability. Colors' actual ARM GPS constructor/read/destructor
+has been exercised with a deterministic provider; full gameplay and physical
+Windows/Android fixes still require hardware testing.
+
 PocketHLE runs Windows CE / Windows Mobile (Pocket PC) applications on
 modern hosts by **high-level emulation**: the guest's ARM (or MIPS) code
 is executed instruction-by-instruction, but every call into a Windows CE
@@ -85,48 +188,6 @@ refactor.
 15. **`WM_LBUTTONUP` clears `MK_LBUTTON` from `wParam`.** Synthetic taps follow
     the Win32 message ABI; Chopper Fight's sprite controls need the release
     edge to arrive with the button state cleared.
-16. **File-mapping handles and views have separate lifetimes.** A successful
-    `CreateFileMappingW` takes ownership of a `CreateFileForMappingW` handle;
-    closing the mapping handle must not invalidate active views. Writable
-    `UnmapViewOfFile` flushes before freeing the page-aligned guest-heap copy.
-    See §11.
-17. **Plain RAR/ZIP launches preserve the executable's enclosing folders.**
-    Infer `GetModuleFileNameW` and a specific VFS mount from the executable's
-    path inside the archive so nested game data stays reachable. Root-level
-    archives retain the generic legacy install path; CAB install metadata is
-    still authoritative. See §11.
-18. **Guest-generated code in data/stack pages is executable only after
-    page-scoped promotion.** Bubbles for Pocket PC v1.0 beta 3 writes a
-    20-byte WndProc thunk at `0x5fffff74`, calls
-    `FlushInstructionCache`, then installs it with
-    `SetWindowLongW(GWL_WNDPROC)`. Unicorn's backing page must be promoted
-    as well as its virtual-TLB entry; preserve the original read/write
-    rights and invalidate translated code. Do not make all stack/heap
-    pages executable: Zuma's fast framebuffer stores rely on non-executable
-    data pages. Regression tests live in
-    `crates/pocket-cpu/tests/generated_code.rs`.
-19. **AYGSHELL ordinals are generation-specific.** Bubbles for Pocket PC
-    v1.0 beta 3 imports ordinal 34, but its call site passes a 32-byte
-    `SHMENUBARINFO` (`cbSize=32`, parent `FAKE_HWND`, toolbar ID 100) and
-    reads `hwndMB` at `+0x1c`. The shared Pocket PC 2003 table names #34
-    `SHRecognizeGesture`; only this menu-bar-shaped call gets the legacy
-    `SHCreateMenuBar` result. Do not globally reassign #34 or change
-    ordinary 20-byte gesture calls.
-20. **Stylus polling preserves short press edges.** UNO's name-entry keypad
-    polls `GetKeyState(VK_LBUTTON)` and `GetCursorPos`. If Android delivers a
-    quick down/up pair between guest slices, `GetKeyState` must observe the
-    oldest unconsumed transition and keep an already-delivered down state until
-    its matching up is consumed; `GetAsyncKeyState` reports the newest physical
-    transition. Otherwise the release can erase the tap before UNO polls it.
-    `GetCursorPos` reflects the latest queued position. See
-    `queued_short_pointer_taps_preserve_the_get_key_state_press_edge` in
-    `crates/pocket-winceapi/src/coredll.rs`.
-21. **Synthetic key messages carry their scan-code ABI.** UNO's name-entry
-    path maps the scan code in `WM_KEYDOWN.lParam` back to a virtual key with
-    `MapVirtualKeyW`; a bare repeat count looks like scan code zero and drops
-    host-entered characters. Preserve scan, extended-key, repeat, and
-    key-release bits. See `keyboard_messages_include_scan_and_transition_bits`
-    in `crates/pocket-winceapi/src/coredll.rs`.
 
 ## 2. Crate graph
 
@@ -174,25 +235,13 @@ these exact values.
 | Slot 0 alias | `0x0001_0000` | `0x0002_0000` | `SLOT_ALIAS_BASE`. WinCE ran the active process aliased into slot 0; images based at `0x0001_0000` are mapped here *as well as* at their own base. |
 | Module region | `0x3000_0000` | stride `0x0100_0000`, end `0x4000_0000` | `MODULE_REGION_BASE`. Where an image goes when its requested base is taken or unusable. 16 slots. |
 | Heap | `0x5000_0000` | `0x0400_0000` | `HEAP_BASE` / `HEAP_SIZE`. Backs `malloc`, `LocalAlloc`, `VirtualAlloc`, `HeapAlloc` — one bump/free allocator, not per-heap. |
-| Stack | top `0x6000_0000` | `0x0010_0000` | `DEFAULT_STACK_TOP` / `DEFAULT_STACK_SIZE`. Grows down. Each extra thread gets its own stack below this. |
+| Stack | top `0x6000_0000` | `0x40000` | `DEFAULT_STACK_TOP` / `DEFAULT_STACK_SIZE`. Grows down. Each extra thread gets its own stack below this. |
 | Thunk pool | `0x7000_0000` | `THUNK_STRIDE` = 32 | `THUNK_REGION_BASE`. One 32-byte slot per import. The slot address *is* the identity of the import — see §5. |
 | Synthetic framebuffer | `0x7800_0000` | screen-sized | `SYNTHETIC_FRAMEBUFFER_BASE`. What `GXBeginDraw` hands the guest when there is no real device buffer. |
 | Kernel traps | `0xF000_0000` | `0x0001_0000` | `KERNEL_TRAP_BASE`. Hooked addresses that are never real code. |
 | Process exit | `0xF000_FF00` | — | `PROCESS_EXIT_TRAMPOLINE_VA`. Initial `LR`; see invariant 4. |
 | Thread exit | `0xF000_FE00` | one per thread | `THREAD_EXIT_TRAMPOLINE_BASE`. Initial `LR` for spawned threads. |
 | User KData page | `0xFFFF_C000` | `0x1000` | `USER_KDATA_PAGE_BASE`. CE's shared read-only kernel page. `USER_KDATA_STRUCT_VA` = `0xFFFF_C800`; the TLS array is at `USER_KDATA_TLS_ARRAY_VA` = `0xFFFF_CB00` with `TLS_SLOT_COUNT` = 64. Games read the tick count straight out of this page instead of calling `GetTickCount`, so it must be kept current every slice. |
-
-Quake III CE reaches its local-server startup with the process stack already
-near its lower edge, then allocates a `0x20838`-byte frame. The former
-256 KiB mapping faulted on the first write below `0x5ffc0000`; keep the
-main stack at 1 MiB so the server can finish starting. The Quake III
-local client/server path routes `NA_LOOPBACK` packets through the engine's
-in-process queue (`code/qcommon/net_chan.c`); `WS2.dll` handles IPv4 socket
-traffic separately. Quake3CE obtains socket errors through
-`ws2.dll!WSAGetLastError`; keep those error values scoped to the active guest
-thread and separate from `coredll.dll!GetLastError`, which the port also uses
-for file enumeration. The Winsock compatibility layer is in-process and must
-never open host sockets.
 
 Sentinel handles, deliberately outside every mapped region so a guest
 that dereferences one faults loudly instead of corrupting data:
@@ -205,25 +254,11 @@ that dereferences one faults loudly instead of corrupting data:
 | `GLES_CM_MODULE_HANDLE` | `0x1000_0004` |
 | `GLES_CL_MODULE_HANDLE` | `0x1000_0005` |
 | `HSS_MODULE_HANDLE` | `0x1000_0006` |
-| `OLE32_MODULE_HANDLE` | `0x1000_0007` |
-| `AYGSHELL_MODULE_HANDLE` | `0x1000_0008` |
-| `WS2_MODULE_HANDLE` | `0x1000_0009` |
 
 `pocket-pe` deliberately does **not** apply WinCE's XIP-in-ROM mapping or
 per-process slot relocation. Each game gets a private flat 32-bit space,
 so one contiguous mapping is enough; base relocations are applied only
 when the requested image base is not free.
-
-**Generated code can live in a stack or data page.** Bubbles for Pocket PC
-v1.0 beta 3 builds a 20-byte ARM WndProc thunk at `0x5fffff74`, calls
-`FlushInstructionCache` on that range, then registers it with
-`SetWindowLongW(GWL_WNDPROC)`. Unicorn's backing region is non-executable by
-host default, so `FlushInstructionCache` promotes only the touched page and
-invalidates the translated-code range. If a guest reaches writable code
-without flushing first, the CPU must stop at the first `FETCH_PROT`, promote
-the page outside the Unicorn callback, then retry from the faulting PC.
-Keep unrelated stack/heap pages non-executable so the fast data-store path
-remains available.
 
 ## 4. Loading, and the three IAT strategies
 
@@ -274,18 +309,10 @@ at load time, and its answer is frozen into guest memory. A handler whose
 return value depends on mutable state must be strategy 3.
 
 The dynamic-export DLL list in step 6 is hard-coded at
-`crates/pocket-kernel/src/lib.rs`: `coredll.dll`, `commctrl.dll`, `gx.dll`,
-`ddraw.dll`, `libgles_cm.dll`, `libgles_cl.dll`, `hss.dll`, `ole32.dll`,
-`ws2.dll`, and `ws2_32.dll`. Adding a module to `pocket-winceapi` without
-adding it here means `GetProcAddress` on it returns `NULL`.
-
-Runtime-loaded code DLLs are handled separately: `LoadLibraryW` maps their
-sections, applies PE32 `HIGHLOW` relocations, binds imported system ordinals
-and names to the prebuilt dynamic thunks, and exposes the module's exports to
-`GetProcAddressW`. The loader runs guest `DllMain(DLL_PROCESS_ATTACH)` through
-a thunk re-entry frame before returning the module handle; resource-only DLLs
-and MUI satellites remain data-only. Quake3CE uses this path for `uiarm.dll`,
-`cgamearm.dll`, and `qagamearm.dll`.
+`crates/pocket-kernel/src/lib.rs:1620`: `coredll.dll`, `commctrl.dll`,
+`gx.dll`, `ddraw.dll`, `libgles_cm.dll`, `libgles_cl.dll`, `hss.dll`.
+Adding a module to `pocket-winceapi` without adding it here means
+`GetProcAddress` on it returns `NULL`.
 
 ## 5. Dispatch
 
@@ -311,16 +338,11 @@ A handler returns a `DispatchOutcome` (`:521`):
 | `JumpTo(va)` | Resume the guest at `va` instead of `LR`. Used to block modally by re-entering the same thunk — see `message_box_w`. |
 | `Halt(reason)` | Stop the run loop. `ExitProcess`, `TerminateProcess`. |
 
-**`resolve_handler` memoizes by `thunk_va`, including negative results**
-(`crates/pocket-winceapi/src/lib.rs:280`). Two consequences:
-
-* Registering a handler after the first call to a thunk has no effect on
-  that thunk.
-* In tests, every `Thunk` you build must get a **distinct** `thunk_va`.
-  The `fake_thunk` helper (`:459`) leaves it at 0, so a loop that reuses
-  it answers every lookup from the first entry's cache — this has already
-  produced one confusing test failure.
-
+**`resolve_handler` memoizes by `thunk_va` and import identity, including negative results**
+(`crates/pocket-winceapi/src/lib.rs:280`). Runtime DLL slots may be reused after `FreeLibrary`: the cached DLL,
+binding and friendly name must still match before a cached handler is used.
+Changed import metadata at the same address replaces the cache entry. Handler
+registration explicitly clears the cache.
 Unresolved lookups fall back to `ignored_dll` → `ignored_dll_stub`.
 `IGNORED_DLLS` (`:83`) currently holds only the `fmodce` prefix, with a
 `FSOUND_GetVersion` → `0x4070_0000` override so version checks pass.
@@ -388,46 +410,11 @@ correct. The fix is guarded by `ctx.kernel.fb_mapped` in
 `crates/pocket-winceapi/src/gles.rs` and pinned by
 `swap_buffers_pushes_pixels_into_a_mapped_gapi_framebuffer`.
 
-**GDI DIB pixel memory follows the bitmap handle.** UNO repeatedly creates
-480x800 RGB565 DIBSections (768 KB each). `DeleteObject` must free the
-`Bitmap::dib_bits_va` allocation in the guest heap as it removes the GDI
-object; otherwise the game exhausts its 64 MB heap and later DIB creation
-fails. `deleting_dib_sections_reclaims_their_guest_heap_pixels` pins this.
-
-**Active Ball 1.8 fails during resource loading, before its main window is
-created.** Its ARM CAB calls `coredll.dll!_strlwr` 347 times while indexing
-bundled resource names; with that import unimplemented, the guest faults
-reading address zero before `RegisterClassW`, `CreateWindowExW`, GDI painting,
-or GAPI. After `_strlwr` is handled, the game calls two exports from its
-private `imagelib_ce.dll`: `IMG_LoadImageStream` and `IMG_GetLastError`. The
-bundled 693-byte `system.png` ends after a complete IDAT chunk without IEND,
-so the HLE closes only otherwise-complete PNG streams before decoding them.
-The handlers live in `coredll.rs` and `game_dlls.rs`;
-`game_dlls::tests::image_stream_decodes_png_to_argb_and_reports_errors`
-pins the decoder contract.
-
 `frame_counter` is the liveness diagnostic *and* the host's "new pixels
 are ready" signal — the CLI's frame-dump hook and `--max-frames` both
 fire off it. `frame_counter=0` after a run that reported no errors means
 the guest executed fine and nothing reached a presentation point — look
 at the two paths above, not at the CPU.
-
-**Clip all GLES frustum planes before the perspective divide.** Quake3CE submits triangles that cross the view frustum; near-only clipping lets vertices behind the camera or beyond the far/side planes produce screen-spanning spikes. `pocket-gles::raster::clip_frustum` clips the six GL planes and keeps `w` positive before projection.
-
-**Honor uploaded GLES mip chains during minification.** Quake3CE uploads successive levels with `glTexImage2D` and selects `GL_LINEAR_MIPMAP_NEAREST`; sampling only level 0 makes the arena surfaces and first-person weapon visibly shimmer and stripe. `Texture` stores each uploaded level, and the rasterizer derives perspective-correct UV gradients per screen pixel to choose the minification filter and mip level. `mip_levels_are_sampled_and_subimage_targets_the_requested_level`, `linear_mipmap_nearest_selects_the_closest_uploaded_level`, and `linear_mipmap_linear_blends_between_uploaded_levels` pin the behavior.
-
-**3D Air Disc 1.02 is gated on its startup CEDB database.** The title
-creates and opens a player/properties database, then writes two initial
-properties before it enters gameplay. If `CeCreateDatabaseEx`,
-`CeOpenDatabase`, `CeSeekDatabase`, or `CeWriteRecordProps` falls through
-to the default zero-return stub, the game raises its own "Can not write in
-prop-a" fatal dialog before the first game screen. GDI can still paint that
-dialog and increment `frame_counter`, so a nonzero counter alone is not
-proof that gameplay started. The CEDB implementation lives in
-`crates/pocket-winceapi/src/cedb.rs`; its per-run object store is in
-`crates/pocket-kernel/src/cedb.rs`.
-
-**3D Air Disc 1.02 is landscape artwork rendered into the 240x320 GAPI panel.** Forcing a 320x240 guest screen triggers the game's own `GraphicBuffer::BlitRight` fatal dialog. Keep the guest geometry at portrait and assign `RotationPref::Cw90` during library import from its CAB name or executable; the frontend then turns the picture and inverse-maps stylus taps.
 
 **The display is 240x320 portrait unless something says otherwise**, which
 is the Pocket PC these games mostly shipped on. Geometry is not a
@@ -477,16 +464,23 @@ centered after fullscreen resizing. Pointer input still maps through the same
 inverse rotation. F11 exits and restores the fullscreen state from before the
 mode; outside it, F11 keeps toggling ordinary borderless fullscreen.
 
-**Android throttles WVGA uploads to 30 Hz.** UNO's 480×800 framebuffer expands
-to a 1.5 MB RGBA snapshot; copying and uploading it at 60 Hz creates avoidable
-CPU and allocation pressure on a phone. `pocket-android-jni::runner` caps only
-frames with at least 480×800 pixels at 33 ms; lower-resolution games remain at
-16 ms. This is presentation-only: the runner still drains input at its normal
-frame-hook cadence.
-
 Two rasterizer details that look like bugs and are not: an incomplete
 texture samples as opaque white (matching GL ES), and the software GL
 tests share a `TEST_LOCK` because the context is process-global.
+
+Software GLES allocation optimizations (performance v1 delivery): fully inside
+finite triangles with projected bounds at most 4x4 pixels bypass polygon
+allocations/clipping; larger or intersecting primitives retain the clipper.
+Lists, strips and fans stream in original order from assembled vertices.
+CpuMem reads directly into reusable scratch with read_mem_into; failed reads
+abort the draw without retaining guest pointers. Benchmarks are synthetic,
+not game FPS, and run only when explicitly invoked.
+
+Desktop and Android successful imports automatically open the existing game
+name editor with the detected display name prefilled. Renaming persists by
+stable game ID (not display-name matching, which may collide). Empty names
+remain rejected; cancelling keeps the imported entry and detected name. This
+applies to both Pocket PC and Gizmondo archives and raw executables.
 
 **Texturing is a cascade, not one stage.** GL ES 1.1 multitexturing
 applies the enabled units in ascending order, each combiner taking the
@@ -542,8 +536,6 @@ shows **zero** "unimplemented call" warnings, renders a "Test App /
 Hello, World! / OK" message box, accepts Enter, and halts through
 `ExitProcess`.
 
-**Android JNI must link the target's compiler-rt cache-flush helper.** Unicorn's Android JIT emits `__clear_cache`; bionic does not export it, so leaving the runtime archive out of `libpockethle_jni.so` can fail when Android loads the library. `frontends/pocket-android-jni/build.rs` searches both `lib/clang` and `lib64/clang` layouts for the target-specific archive. NDK releases differ in which layout they use; `frontends/pocket-android-jni/src/android_link.rs` pins both with regression tests.
-
 ## 8. The synthetic message pump — read this before diagnosing a stall
 
 There is no host message queue. `GetMessageW` and `PeekMessageW`
@@ -551,20 +543,6 @@ fabricate `WM_PAINT` / `WM_TIMER` traffic, and once
 `synthetic_message_count` reaches `synthetic_message_budget` they
 fabricate `WM_QUIT` (`crates/pocket-winceapi/src/coredll.rs:6682` and
 `:6739`). The guest then runs its own perfectly ordinary shutdown.
-
-UNO's immediate startup `WM_ACTIVATE` reaches a null guest callback before
-its initial message pump runs. Skip this one synthetic event for UNO,
-identified by its executable name; other titles still receive activation
-because SkyForce Reloaded only calls `GXBeginDraw` after it. Keep this
-workaround title-scoped.
-
-A timer installed with a non-null `TIMERPROC` keeps that guest callback in
-`WM_TIMER.lParam`; `DispatchMessageW` invokes it with `(hwnd, WM_TIMER,
-idEvent, GetTickCount())` instead of calling the window procedure. With a
-null callback, the ordinary WndProc path remains. Bubble Breaker (VGA/WVGA)
-uses this callback route; sending its timer messages only to the WndProc made
-taps appear inert because the game move and score update ran in the timer
-callback.
 
 A fabricated periodic `WM_PAINT` is not itself a background-erase request.
 `DefWindowProcW` paints the class brush on the initial paint or after
@@ -661,13 +639,11 @@ lets the host present frames while the box is up.
 
 ## 10. Threads and the cooperative scheduler
 
-One guest thread runs at a time. There is no host thread per guest
-thread; the scheduler is cooperative and the only scheduling points are
+Within each process, one guest thread runs at a time. There is no host
+thread per guest thread; the scheduler is cooperative and the only scheduling points are
 `Sleep`, `WaitForSingleObject`, `WaitForMultipleObjects`, `GetMessageW`
 and `PeekMessageW`. A guest that spins without calling one of those
-starves every other thread by construction.
-
-**A blocking primary-thread `GetMessageW` is itself a scheduling
+starves every other thread by construction.**A blocking primary-thread `GetMessageW` is itself a scheduling
 point.** Rayman Ultimate parks its engine on a worker thread and runs
 only the classic pump on the primary; the pump's synthetic `WM_PAINT`
 traffic made `GetMessageW` succeed forever, and the parked worker was
@@ -676,14 +652,6 @@ never resumed (`frame_counter` stayed `0`).
 before the pump's synthetic answer, resuming it once and re-entering
 the pump afterwards; `GuestThread::parked_in_pump` preserves the
 primary thread's `GetMessageW` call site across that hand-off.
-
-**Modal dialog pumps are cooperative scheduling points.** A main-owned
-dialog may run a ready worker and re-enter the dialog when the worker
-blocks. Quake3CE creates its startup memory dialog on a worker while the
-main thread initializes memory, then calls `EndDialog` from the main
-thread. `ModalDialog` preserves its owner and original call frame;
-`end_dialog` resumes the owner so it can close the dialog and return
-normally rather than leaving an orphaned panel over gameplay.
 
 **`CreateThread` parks the new thread and returns the handle to its
 creator** (invariant 9). It does not enter the thread, `CREATE_SUSPENDED`
@@ -772,26 +740,6 @@ Swallowing the frames is what gets the game past its loading screen.
 Both pseudo-devices resolve *before* path resolution, since neither is a
 file and `resolve` would otherwise fail them.
 
-**File mapping is backed by bounded VFS objects.** Rayman Ultimate imports
-`CreateFileForMappingW`, `CreateFileMappingW`, `MapViewOfFile`,
-`FlushViewOfFile`, and `UnmapViewOfFile` while loading map data. The VFS
-keeps mapping handles separate from ordinary file handles; a mapping made
-from `CreateFileForMappingW` owns its source file until the mapping handle is
-closed and every view has been unmapped. `PAGE_READONLY` and `PAGE_READWRITE`
-are supported with a 64 MiB cap. Each view is a 4 KiB-aligned guest-heap copy
-because the CPU interface has no releasable host-backed mapping; flush and
-unmap write back only `PAGE_READWRITE` / `FILE_MAP_WRITE` views. Named
-cross-process sharing and CE 5.0 `PAGE_WRITECOPY` are not implemented.
-
-**Loose archives keep the executable's install path.** Plain RAR/ZIP launch
-infers the virtual executable path from its parent folders and mounts that
-host directory at the corresponding guest prefix. For example, an archive
-containing `RaymanUltimate/RaymanUltimateARM.exe` gets a
-`Program Files/RaymanUltimate` mount, so both the reported module path
-and asset paths resolve in the same extracted tree. A root-level archive keeps
-the legacy `Program Files/Game` location. CABs continue to use the
-install paths declared by the CAB, not this heuristic.
-
 ## 12. Audio — two transports
 
 `AudioEngine` (`crates/pocket-kernel/src/audio.rs`) is fed by two
@@ -799,9 +747,28 @@ independent paths that mix together. Which one a game uses decides where
 a silence bug lives.
 
 **`waveOut` (`coredll`).** The guest decodes audio itself and hands over
-finished PCM. `waveOutWrite` → `push_samples`. This is a *stream*: the
+finished PCM. `waveOutWrite` → `push_wave_samples`. This is a *stream*: the
 guest owns timing and back-pressure, so `CALLBACK_EVENT` must really
 signal or the mixer thread spins (§10).
+
+Host callback blocks are part of the refill latency. Stuntcar Extreme submits
+8192-byte stereo 16-bit buffers at 22050 Hz with CALLBACK_EVENT: each holds
+2048 frames / 92.9 ms. A simulated 100 ms host callback reproduces the uploaded
+PCM's 7.1 ms holes every 100 ms. Several returned buffers previously collapsed
+into one signal on its auto-reset callback event. Keep subsequent driver
+notifications in WaveOutState.event_done while that event is signalled, then
+deliver them separately during retirement service once the event is clear.
+WHDR_DONE still follows actual sample consumption. Ordinary SetEvent remains
+binary; manual-reset callback events retain their existing coalescing behavior.
+Discard undelivered entries when their wave device closes or event disappears.
+The native Stuntcar simulation no longer has those periodic holes even with
+100 ms host blocks; retain the batched completion regression test.
+
+Use the driver's default CPAL buffer size. The earlier 10 ms request did not
+resolve the Windows report and is removed. Never repeat samples, change
+playback speed, retire headers early or add a game-name exception.
+The temporary host callback probe was removed after Windows validation of
+the event-completion correction. No diagnostic environment flag remains.
 
 *Buffer completion is not a message-pump event.* On WinCE the driver's
 own thread reports a drained buffer, so a game may wait for one without
@@ -921,13 +888,6 @@ each frontend puts *into* that path is a user preference, and both
 launchers persist it in `<root>/config.json` (`LauncherConfig`) or
 `<root>/games/<id>/game.json` (`GameSettings`).
 
-**Gameloft UNO imports as WVGA.** Its CAB calls the app simply `UNO`, but the
-supplied build creates 480×800 DIB sections. `guess_screen` must recognize that
-name and store `ScreenPref::Wvga`; both Android and desktop launchers use the
-persisted geometry before starting the guest. Existing entries keep their saved
-screen setting, so an already-imported UNO must be changed to 480×800 (WVGA) in
-per-game settings or reimported once.
-
 **Keybindings are global, in `config.json`.** `pocket_library::keybindings`
 maps a host key name to a `GuestButton` and on to the GAPI VK the guest
 sees (arrows 0x25..0x28, `RETURN` 0x0D, vkA..vkStart 0xD1..0xD4). The
@@ -1034,10 +994,7 @@ below it:
    `CreateWindowExW` reports `wndproc=0`, fix that false class hit before
    changing the message pump. Mini-Dogfight 1.5 also stores fullscreen GUI
    dimensions as `100%`; `_wtol` must parse the numeric prefix or its
-   `StretchBlt` destination becomes 0x0 and the menu stays black. A
-   `FETCH_PROT` on a stack/data page immediately after
-   `FlushInstructionCache` is instead a generated-thunk permission failure;
-   promote the touched page before changing rendering or message delivery.
+   `StretchBlt` destination becomes 0x0 and the menu stays black.
 4. `frame_counter` huge but every captured frame identical? Something is
    bumping the counter without drawing. Raise `--dump-frame-stride` to
    confirm, then find the handler (§6).
@@ -1068,3 +1025,1456 @@ Inferring the root only from directories that contain a file yields
 `None`; materialization then falls back to basenames and resource
 `FindFirstFileW` searches fail. Keep this behavior pinned by
 `nested_install_subdirectories_share_their_true_root` in `pocket-cab`.
+
+
+## 15. Image and thread memory lifetimes
+
+The ARM EXE loader reserves CPU image pages, completes aliases and IAT
+fixups, then discards the section payloads in Process.image. That object
+retains section metadata; resources move to KernelState.resources. The CPU
+keeps backing bytes only for pages not yet committed; see §19. MIPS and
+CPU wrappers without deferred-page support retain the eager fallback.
+
+Runtime modules retain their exact section and thunk mappings in
+`LoadedModule.resident_regions`. `FreeLibrary` decrements the load count;
+the last reference calls `DllMain(base, DLL_PROCESS_DETACH, NULL)` before
+unmapping and refunding resident RAM. A rejected PROCESS_ATTACH and partial
+mapping failures also release their mappings. Module slots are reused, so
+CPU hooks, execution/permission history, translated code and dispatcher
+cache identities must not survive as stale state for another image.
+Resource satellites carry an owner reference and are released with their
+parent unless explicitly retained elsewhere. HLE system modules are pinned
+for the process lifetime. Native dependencies are recursively bound and
+retained through graph reachability, as described in §18.
+
+Thread stack lifetime is separate from handle lifetime. Natural return,
+`ExitThread` and `TerminateThread` release the stack; handles and exit codes
+remain available to waits, duplicates and `GetExitCodeThread`. Private
+stacks return to the already mapped heap arena and refund their resident
+page charge. External stacks are unmapped and their address slots reused;
+the main stack is unmapped when its thread exits even if workers continue.
+Creation failures roll back their reservation. Keep the compatibility guard
+pages and preserve the rule that CreateThread returns to its creator.
+
+## 16. Guest RAM diagnostic and failure contracts
+
+`tools/ramtest` contains a freestanding ARM diagnostic, generated PE fixtures
+and an importable Gizmondo ZIP. Its title marker selects the existing profile;
+never add a game-name branch for the diagnostic. `pocket-core/tests/ram_guest.rs`
+runs the actual shipped image with Unicorn and verifies its report and teardown.
+Rebuild fixtures with `build.py` whenever the guest C or imports change.
+
+LocalFree failure returns its input handle; HeapFree failure returns zero.
+Size queries and realloc failures must set the calling thread's error and
+preserve the original allocation. A failed realloc copy releases the new
+reservation before propagating a CPU error. Reallocated tails follow the
+existing zero-filled heap policy. This still uses one backing process heap;
+independent HeapCreate arenas and movable local handles are not implemented.
+LoadLibrary errors distinguish absent modules, invalid images, exhausted RAM
+and rejected attach. Missing exports and invalid module handles set errors.
+
+Off-screen DirectDraw allocation failure must return E_OUTOFMEMORY and a null
+output, never substitute the panel mapping. Check dimension multiplication
+before allocation. Failed object allocation rolls back partial heap blocks and
+the new pixel buffer. Test fixtures must give the allocator the same arena
+capacity as the mapped CPU heap. Sleep already switches directly to a ready
+worker; scheduler tests must preserve that behavior.
+
+Host-run child process completion is deferred until `run_process` has dropped
+the child emulator, including its CPU image and heap RAM charges. Use
+`HandleTable::defer_process_exit` before guest execution and
+`complete_process_exit` after teardown. Guest exit codes are recorded earlier
+but process waiters and remote process exit queries must not observe them yet.
+Thread exit remains independently observable. Preserve the delayed-cleanup
+regression: a parent cannot finish its process wait while four child pages
+are still charged. VFSTEST keeps its strict NAND/RAM equality check.
+
+Cross-process handle tests cover closure of the original and intermediate
+aliases, parent teardown, retained shared state, final reference cleanup and
+rejected use of closed aliases. They do not imply general concurrent process
+execution or remote thread control, which remain outside the current model.
+
+The guest diagnostic writes its report to `\Flash Disk\RAMTEST.TXT`, not
+beside its executable on the read-only SD card. The Unicorn integration test
+must use a read-only SD mount and writable Flash Disk, as the desktop runner does.
+
+
+## 17. Native DLL thread and normal process notifications
+
+`dll_lifecycle` retains registers, SP, FPSCR and the calling thread's error
+while native DllMain runs through the dedicated return hook at 0xF0000008.
+Do not use the descending worker-exit trampoline slots for callback returns.
+Worker attach is delivered on its first execution before its entry point,
+not from CreateThread. No retroactive attach is sent when LoadLibrary runs
+on an existing thread. Attach visits executable DLLs in load order; clean
+thread detach visits them in reverse order, on the exiting thread, before
+its stack is reclaimed. Passive resource satellites receive no callbacks.
+Callback return values for thread notifications and process detach are ignored.
+
+ExitProcess and top-level EXE return deliver PROCESS_DETACH with a non-null
+reserved argument. Explicit FreeLibrary keeps reserved NULL. All native DLLs
+stay mapped until the entire process-detach sequence returns, then mappings,
+thunks and RAM charges are released, regardless of remaining load references.
+The calling stack survives until then too. Main ExitThread while workers remain
+receives THREAD_DETACH; the last worker triggers process detach on its own
+stack rather than attempting callbacks on the already released main stack.
+Process exit does not send per-thread detach to the other live threads.
+
+Forced TerminateThread suppresses its thread detach; TerminateProcess and the
+CE implicit termination trap keep their forced teardown path without guest DLL
+callbacks. Host Stop and slice-budget exhaustion are not normal process exit.
+A callback sequence excludes scheduling other workers, and API-boundary
+preemption does not interrupt it. A yielded worker callback retains its frame
+until its owner resumes. Synchronizing across threads, recursively loading DLLs
+or calling FreeLibrary from DllMain remains outside the documented safe usage
+of the CE entry point; do not advertise those as supported loader behavior.
+
+The shipped diagnostic checks callback reason/order, thread identity,
+reserved arguments, FALSE return handling, saved error state, natural worker
+return, ExitThread, termination of a suspended worker, and process cleanup.
+Unicorn fixtures additionally cover explicit ExitProcess and the main-exits-first
+case. RAMTEST.TXT covers 128 checks; DLLTEST.TXT receives its final PASS during
+process detach, after the user dismisses the final message box.
+
+
+## 18. Runtime native dependency graphs
+
+LoadLibrary maps the complete native dependency graph before entering any
+PROCESS_ATTACH callback. HLE imports retain their existing hooks; native
+imports bind directly to relocated guest exports, by name or ordinal. Resolve
+new dependencies beside the importing DLL first (case-insensitive filename),
+then through the existing module search. Publish exports before traversing
+imports so cycles bind without allocating duplicate copies. Native forwarder
+exports remain rejected by prepare_runtime_module; static EXE import loading
+is not added by this runtime loader. Image page commitment follows §19.
+
+LoadedModule.dependencies stores unique native import edges. Its refcount
+counts explicit LoadLibrary references, not imported edges. A dependency first
+loaded by an import starts with zero explicit references. A cached explicit
+LoadLibrary adds one, even when the module originally came from an import.
+FreeLibrary collects modules unreachable from remaining explicit roots;
+cycles are therefore reclaimed together without leaking reference counts.
+Resource satellites retain their existing owner-reference contract.
+
+New modules are ordered dependency-first (DFS postorder, with each cycle
+visited once). PROCESS_ATTACH follows that order; normal detach reverses it.
+Keep every collected mapping and initialized dependency resident until all
+callbacks finish, then unmap and refund the whole unreachable group.
+The attached flag excludes partially initialized modules from thread/process
+notifications. On failed attach, only completed new attaches receive detach,
+in reverse order, before releasing the entire new graph. Already resident
+initialized dependencies survive a failed importer load.
+
+Missing dependency returns error 126, missing export 127, rejected attach
+1114. Mapping/binding failures roll back all images created by that load,
+exports, hooks, resident RAM and the module-slot allocator; existing modules
+are preserved. Do not turn unresolved native imports into successful HLE
+stubs. DllMain recursive LoadLibrary/FreeLibrary usage remains outside the
+supported CE entry-point contract described in §17.
+
+The shipped ARM diagnostic checks direct imports, ordinal imports, shared
+and explicitly retained dependencies, missing dependencies/exports, rejected
+attach and circular imports. DEPTEST.TXT records and verifies the complete
+attach/detach sequence and ends with DEPTEST_RESULT PASS. All three executable
+exit variants verify this in addition to RAMTEST.TXT and DLLTEST.TXT.
+
+
+## 19. Demand commitment of ARM image pages
+
+Cpu::map_image_region reserves page-aligned image ranges and defers backend
+storage. A cold page contains only its initialized backing bytes (or no bytes
+for zero-fill) and its original protection. First guest fetch/read/write or
+an HLE host read/write commits that page, restores initialized data and zeros
+the rest, then discards the backing copy. Subsequent writes remain in the
+resident backend page; never restore old backing over dirty data. The PE is
+still parsed and relocated at load time; this is deferred physical commitment,
+not a new disk-streaming reader or an eviction mechanism.
+
+Unicorn's virtual TLB fill materializes cold pages before supplying a physical
+translation. The architectural-TLB fallback uses its existing invalid-memory
+hook. Do not install per-instruction or valid read/write hooks: those disable
+normal fast paths. Host helpers must page in too; Unicorn's host memory calls
+can reenter TLB hooks, so never hold an ImagePages/GuestMap RefCell borrow
+across mem_write or mem_unmap. StubCpu follows the same host-access semantics.
+The legacy low slot alias remains eager and MIPS keeps its existing loader.
+
+ImageMemory is a shared per-process physical-page counter attached to the
+same MemoryDivision as heaps/stacks. Heap::program_pages includes it. Reserve
+ranges do not consume program RAM. Each successful page-in acquires one page;
+allocation or initialization failure releases the charge and leaves the page
+retryable. Profile switches include resident image pages and roll back on
+insufficient capacity; rebinding the same device must not double-charge.
+
+Runtime DLL mapping records complete virtual ranges for cleanup, but only
+thunks and image pages actually accessed are charged. Bind imports and
+preflight required entry pages before starting attach callbacks. Image
+page-in OOM during that transaction returns LoadLibrary NULL/error 8 and
+releases all new reservations/exports/charges/slots. Guest-access page-in
+OOM stops with an explicit CPU fault rather than silently overcommitting RAM.
+Do not eagerly materialize a whole image merely to query exports or unload it.
+
+Unmap validates the entire image range, removes resident backend pages and
+cold backing, refunds only resident charges, and clears hooks/TLB/code caches
+before address reuse. Pages cannot reappear after unload; a reload restores
+original initializers and zero-fill instead of the previous dirty data.
+
+The RAMTEST v5 image warms its own code/data before baseline measurements so
+unrelated first-use pages cannot change an allocation/refund comparison.
+pageprobe.dll separately tests cold code, initialized data, zero-fill, repeated
+accesses, untouched tails, dirty-data persistence and unload/reload. The three
+Unicorn process-exit variants still run all DLL lifecycle/dependency tests.
+
+
+## 20. TLS context and API errors
+
+TLS slot allocation is per process (64-bit bitmap); slot values are per thread.
+The KData lpvTls pointer still addresses the active guest array at 0xFFFFCB00.
+KernelState.tls_owner identifies that array's owner. On a context switch, save
+its contents and restore the target thread's snapshot (or zeros on first entry)
+before executing any guest code or DllMain. Read the actual guest window rather
+than reconstructing values from TlsSetValue calls: CE CRTs write it inline.
+The central run-loop boundary covers all scheduler transitions, including a
+worker-to-worker handoff. TLS handlers also synchronize for direct API dispatch.
+The fast path for the same owner performs no CPU memory access.
+
+TlsAlloc and TlsFree clear the selected slot in the active window and every
+saved thread, avoiding stale values after reuse. Publish the bitmap change
+only after the guest write succeeds. Exhaustion returns TLS_OUT_OF_INDEXES
+and error 8. Invalid Get/Set/Free indices and Free on an unallocated slot fail
+with error 87. CE Get/Set deliberately validate only the range 0..63, not the
+allocation bitmap. Successful TlsGetValue clears the calling thread's error
+(also when returning NULL); successful Alloc/Set/Free preserve it.
+
+Keep TLS available through normal thread/process detach notifications. Drop
+the saved array only after the thread is finished; never re-save a finished
+outgoing owner. Process teardown clears snapshots and the slot bitmap after
+normal detach. Values are opaque pointers: cleanup never frees pointees.
+Host snapshots do not introduce a second guest mapping or physical RAM charge.
+Each process owns its own KData window, bitmap and snapshots; switching back
+to a preserved launcher retains its TLS state with the rest of its CPU/state.
+
+WaitForMultipleObjects validates count and the handle-array pointer before
+reading it. Parameter failures return WAIT_FAILED/error 87; null, invalid-value
+and closed handles return WAIT_FAILED/error 6. Failure must not consume a
+signalled event or semaphore. Preserve typed image-page OOM instead of treating
+it as an invalid pointer. Existing compatibility for unmodeled wait-object
+classes is unchanged; this audit covers TLS and the RAM/thread/handle error
+contracts, not a claim that every emulated WinCE API is fully conformant.
+
+The ARM v6 diagnostic runs 128 checks, including actual main/two-worker TLS
+switches, inline access, zero initialization/reuse, LastError, exhaustion,
+invalid waits and TLS availability/modification in native DllMain attach and
+detach. All three process-exit variants verify reports and empty TLS snapshots
+at teardown. No production instrumentation or game-name special case is added.
+
+
+## 21. Independent processes and remote thread controls
+
+Generic CreateProcessW launches a CPU/kernel on its own host thread. A shared
+handle domain assigns unique process/thread IDs and provides a gate around
+API dispatch and teardown. Do not hold this gate during guest CPU execution,
+frame hooks or startup acknowledgement: recursive SDCreateProcess and remote
+startup would deadlock. SDCreateProcess retains the preserved-parent foreground
+handoff, independent of the generic CreateProcessW behavior.
+
+Creation is transactional: resolve/validate the image, construct the child,
+attach shared handles and physical RAM, initialize WinMain/GetCommandLineW,
+acknowledge readiness, write PROCESS_INFORMATION, then release the startup gate.
+An invalid output pointer must never execute the child; initialization/OOM
+failure returns an API error and refunds resources. Dead callers cancel held
+children. CE fInheritHandles must be FALSE; duplication remains explicit.
+Supported creation flags are 0 and CREATE_SUSPENDED; other flags fail with
+ERROR_NOT_SUPPORTED instead of pretending to implement debugging.
+
+Remote SuspendThread/ResumeThread update authoritative counts in the domain
+and queue requests for the owning CPU. Apply requests at slice boundaries and
+before dispatching an already reached API hook. Save the exact continuation
+before parking; never execute the stale hook after changing its owner/PC.
+Remote termination does not execute guest detach callbacks. Preserve primary
+thread exit status while workers keep the process alive; final worker/process
+exit signals the appropriate object and releases stacks/TLS/abandoned mutexes.
+A child may outlive its parent: drop the parent's emulator before joining
+children, while shared handles/RAM remain alive through child references.
+
+The desktop session shares stop/input but only its foreground process submits
+frames. All process jobs must finish before completing the session. API state
+is per process; thread-local multimedia stays on the owning host thread.
+ARM v7 verifies all 132 RAM checks plus the separate process/orphan reports in
+three exit variants; the real desktop runner executes the same process probes.
+No temporary instrumentation or game-specific exception is introduced.
+
+## 22. VFS contracts and per-device storage
+
+`vfs_contract.rs` owns guest creation/share contracts, error results and volume
+quotas. Keep `VfsShared` in the process launch context: open-description leases
+and attributes must be shared by parent, child and duplicated handles. A lease
+ends only when its last alias/export is dropped. Check share compatibility in
+both directions; a denied open must not truncate or create a file.
+
+Guest creation must not create missing parent directories. CRT append seeks to
+EOF on every write, including after an explicit seek. Directory removal is real
+and rejects nonempty directories. Rename must not overwrite a destination.
+Respect the most specific mount and canonical path boundary, including read-only
+overlays and symlinks. Find records carry the same attributes as attribute queries.
+Extra attributes are shared session state, not persistent filesystem metadata.
+
+Flash Disk has a 32 MiB logical file-data quota, independent of physical RAM and
+the object store. Serialize size-growth validation with writes/truncation; count
+sparse logical lengths and refund through current file sizes after truncate/delete.
+SD capacity is synthetic (minimum 64 MiB, rounded upward from content size).
+Do not report the host disk's capacity as the emulated device's capacity.
+
+Guest output buffers require `Cpu::check_guest_access` before consuming input or
+mutating files. Loader `read_mem`/`write_mem` intentionally bypass guest protection
+and are not permission probes. Stub and Unicorn check resident and cold image
+permissions without committing cold pages merely to validate a pointer.
+
+VFSTEST v1 exercises 103 ARM checks, child sharing/duplication, protected outputs,
+quota exhaustion/refund and cleanup. Native integration runs it twice and verifies
+RAM restoration; the actual desktop runner also executes it. Keep the private
+probe-directory refusal and never clean unknown game files. RAMTEST v7's 132
+checks remain regression coverage. No temporary production instrumentation.
+
+## 23. DirectDraw DXPAK and compact Mobile interfaces
+
+Do not identify a surface ABI solely by its CE Surface5 IID: both SDK families
+use it. QueryInterface from a retained Surface4 starts an ambiguous view with
+compact slots. Its first slot-19 Lock fixes the compact ABI; a writable 124-byte
+DDSURFACEDESC2 passed to slot 25 fixes the retained Surface5 ABI (Lock 25,
+Unlock 32, AlphaBlt 45). Views own their vtables and share pixel storage; selecting
+one view must not rewrite another. Ordinary compact surfaces keep compact tables.
+
+For 124-byte descriptors, DDSCAPS_PRIMARYSURFACE is 0x200 and OFFSCREENPLAIN
+is 0x40. The compact 108-byte header uses 0x40 for its primary flag. Keep both
+creation and returned descriptors consistent; otherwise a primary surface is
+allocated off-screen and never published. A real HWND plus cooperative-level
+flags at DirectDraw slot 20 is the older SetCooperativeLevel call, not a pair
+of GetAvailableVidMem output pointers.
+
+FIFA's observed failure was slot 25 dispatched as SetPalette, followed by 240
+invalid memcpy scanlines and a NULL slot-32 call. Validate its actual ARM startup
+and the compact/retained COM regression tests. Do not add title-name branches,
+swallow the invalid memcpy, or retain temporary tracing in production.
+
+Classic Compendium additionally leaves the Lock output uninitialized. On an
+ambiguous retained view, NULL RECT/event plus WRITEONLY flags and a writable
+124-byte output identify this Lock even without dwSize. After selecting the
+retained ABI, always return DDSURFACEDESC2; random previous output contents must
+not choose compact offsets. Tests cover first and subsequent dirty outputs and
+the untouched byte after the 124-byte structure.
+
+Retained slot 7 is BltFast, whereas compact slot 7 is Flip. A known source
+surface in r3 plus bounded x/y and BltFast flags selects the retained view.
+Implement the source rectangle to destination-coordinate copy and publish the
+primary surface; drawing only into off-screen memory is not a successful boot.
+The ARM game must visibly reach language selection and advance through input.
+
+## 24. Key release ordering and repeat cadence
+
+Polling key state must consider the newest pending event for the queried key
+only (including the existing C1/D1 aliases). A pending release overrides an
+older pressed state; unrelated releases never press other keys, and unrelated
+presses never hide the queried key. Preserve held keys and diagonal input.
+
+Keyboard repeat deadlines advance from now after each held-key round, rather
+than catching up missed intervals like animation timers. A late host slice must
+not deliver a burst of menu moves. Keep the 400 ms initial delay and the 33 ms
+hold cadence. Do not change WM_TIMER/WM_PAINT scheduling for this fix.
+Regressions cover release-before-message delivery, unrelated input, aliases,
+held-key round-robin and delayed repeat without catch-up. No temporary tracing.
+
+## 25. DirectDraw display timing and complete primary frames
+
+WaitForVerticalBlank must not be a success-only stub. Model a 60 Hz display
+clock using host monotonic time; BEGIN waits for the next blank edge and END
+waits for its end. Preserve deadlines and arguments across thunk retries.
+A waiting main thread yields to ready workers; a waiting worker parks with a
+scheduler deadline and resumes the same call. Do not block the API gate for
+an entire refresh interval. Do not advance missed presentation deadlines in
+catch-up bursts after slow slices or parent resumption.
+
+Pace full-primary write Lock/Unlock presentations, even when pixels are
+unchanged, and synchronized Flip. Explicit vertical waits pay for the next
+presentation once; avoid imposing a second wait. Partial/read-only locks and
+off-screen sprite composition are not display presentations. Preserve
+DDFLIP_NOVSYNC. The 60 Hz value is the modeled display policy, not a measured
+Gizmondo panel specification.
+
+While a primary surface is locked, memcpy scanlines and run-loop readback
+must not publish partial images or inflate FPS. Publish the completed image
+at Unlock, keep frame_counter tied to actual pixel changes, and preserve the
+unlocked GAPI/direct-write path. COM views share the lock through their pixel
+storage. Keep input ordering and repeat fixes: their regressions reproduce
+independent defects. No title-name hacks or temporary production tracing.
+
+Validate edge timing, static-image presentation pacing, retry argument
+preservation, worker wakeup and locked-scanline suppression, plus actual ARM
+FIFA/Classic startup and the existing ARM RAM/VFS integrations. The Windows
+GUI tap/hold behavior and audio require the user's emulator test.
+
+## 26. Frontend input polling is independent of pixel readback
+
+FrameHook also drains frontend input and stop requests. Never gate all hook
+calls on frame_counter changes or PRESENT_POLL_BACKOFF. A static DirectDraw
+menu then holds an already released key for up to 250 ms, triggering Classic
+Compendium's own frame-based repeat. FIFA's GetAsyncKeyState edge detection
+can collapse a release/repress that arrives in that same delayed input batch.
+
+Poll the frontend at FRONTEND_POLL_INTERVAL (4 ms), or immediately when a
+frame or child launch requires it. Keep expensive pixel readback on its own
+4 ms / 250 ms leased cadence and leave GUI snapshot throttling intact. Static
+images must not bump frame_counter just to obtain input. Preserve ordered
+keydown/keyup events, the existing key-state semantics and 60 Hz DirectDraw
+presentation timing. Do not introduce a 30 FPS title override or button debounce
+to hide this scheduling defect.
+
+The static-image regression queues two press/release sequences under an
+active direct-presentation lease. It must complete before the 250 ms readback
+interval; it fails with the old hook gating. Actual ARM Classic with one 100 ms
+Down press moves Chess to Checkers at 60 Hz after this fix. FIFA's interactive
+rapid-tap result still requires the user's Windows GUI verification. No private
+timing diagnostics or experimental cadence settings belong in delivery.
+
+## 27. Console-only fullscreen and native GPU reconstruction
+
+F11 toggles borderless fullscreen, F10 captures a game screenshot, and Escape
+leaves fullscreen during a game. These shortcuts are consumed by the launcher;
+virtual Gizmondo piano buttons retain their guest key codes. Release held input
+when switching fullscreen and restore the preceding window size on exit.
+
+Fullscreen gameplay shows only the screen on a black background, without skin,
+toolbar, status or FPS overlay. Gizmondo uses 320x240 at the largest fitting
+integer factor in physical pixels, centered with black bars. Compute the factor
+after applying pixels_per_point so Windows DPI never creates fractional scaling.
+PocketPC retains its native dimensions and selected rotation.
+
+The default GPU filter is original edge-adaptive Catmull-Rom reconstruction
+with local color bounds to limit ringing; it is not xBRZ. Native-sized textures
+are uploaded only when snapshots change, and the GPU shades the displayed
+rectangle. Fullscreen also offers nearest, bilinear, bicubic and Lanczos modes.
+Do not allocate a fullscreen-sized CPU buffer each frame. Keep the ordinary
+egui texture as fallback if shader creation fails. Screenshots capture the painted game rectangle after filtering and rotation
+(see section 29), excluding the fullscreen bars and interface.
+
+Validate integer layout across monitor sizes and DPI, compile the actual
+eframe/glow frontend, and compile/render the delivered shaders in an OpenGL
+context. Real Windows transitions, display-driver performance and screenshots
+need an interactive emulator check. Ship no validation harness or diagnostics.
+
+## 28. Optional SMAA and xBRZ filters
+
+Every filter label includes its visual behavior and cost. Preserve the original
+reconstruction default and the user's choice across window/fullscreen switches.
+SMAA uses the reference three-pass 1x algorithm, area/search lookup textures,
+and native-resolution intermediates. Apply it before display reconstruction
+(sharp variant) or bilinear display scaling (soft variant). This is spatial SMAA,
+not temporal SMAA T2x; no motion vectors or history are available. Cache output
+until a snapshot or preset changes. Clear edge/weight buffers each evaluation
+and restore the caller's framebuffer, viewport, scissor, blend and clear color.
+A failed SMAA setup must leave reconstruction available.
+
+xBRZ is xbrz-rs 0.1.0, an actual CPU implementation of xBRZ 1.8. Preprocess
+only fresh snapshots at fixed x3 to bound CPU and memory costs independently
+of monitor size, then bilinearly sample the result into the original integer
+fullscreen rectangle. Never replace last_frame_snapshot with the enlarged
+image: touch coordinates, aspect ratio and native geometry use the original
+image. Screenshots read the displayed output without changing that snapshot. Switching away from xBRZ must re-upload native dimensions.
+Keep the dependency version pinned and its GPL-3.0-only notice and license
+in frontends/pocket-desktop/licenses. Preserve SMAA's permission notices.
+
+Validate the actual renderer with an OpenGL context: all modes, mode switches,
+cached repaints, output orientation, smoothing, GL errors and state restoration.
+Check diagonal blending and constant-color preservation in the reference SMAA
+passes, and native-frame immutability in xBRZ preprocessing. Do not ship the
+headless EGL validation executable or temporary Cargo/profile modifications.
+
+## 29. Capture the displayed game pixels
+
+F10 and the screenshot toolbar button queue a readback of the game rectangle
+in the next paint callback, immediately after its draw, for both the custom GPU
+renderer and ordinary egui textured meshes. Never recreate the image with a CPU
+filter for a screenshot: that differs from SMAA, xBRZ and the GPU reconstruction.
+Read physical pixels using PaintCallbackInfo so viewport rounding, Windows DPI,
+fullscreen scaling and rotation match what was painted. Intersect the game
+rectangle with its clip and the screen bounds; a clipped window captures only
+the visible game area, without adjacent skin/UI or fullscreen bars.
+
+Read from the current draw framebuffer and restore the previous read framebuffer,
+pixel-pack buffer and pack settings. Flip bottom-up OpenGL rows to top-down PNG
+rows and make alpha opaque while preserving displayed RGB. Encode/save the PNG
+on a background worker, report completion/errors to the app and wake repaint.
+Allow one outstanding screenshot; cancel an unpainted request when the game
+ends or its screen becomes unavailable. Files stay in the library screenshots
+directory. No capture readback happens during normal rendering.
+
+Tests compare screenshots with actual GPU output for all eight filter modes,
+including DPI and clip boundaries, then decode the saved PNG to verify its RGB
+content and asynchronous completion. Keep that headless GL executable outside
+the delivered patch. Interactive F10/window/fullscreen checks remain required
+on Windows. No temporary instrumentation belongs in delivery.
+
+## 30. PocketPC housing and shared display controls
+
+PocketPC window mode uses the code-native PDA housing in pocketpc_layout.rs,
+not a separate framebuffer with a pad beside it. A canonical portrait shell
+contains the LCD, speaker, LED and eleven held controls. Apply one quarter-turn
+transform to shell, LCD, legends and hitboxes; infer its natural orientation
+from the native framebuffer and compose it with the saved user rotation. Do
+not also rotate the guest pixels for the inferred landscape orientation: the
+framebuffer is already landscape. Guest UV and pointer transforms use only
+the user's selected rotation. All legacy guest button VK mappings are retained.
+
+Enable the same Upscale x2 and Filter menu for either device with a framebuffer.
+PocketPC LCD dimensions come from last_frame_snapshot, never the CPU-upscaled
+texture. Window scale is physical x1/x2 divided by pixels_per_point, with an
+aligned physical origin; do not shrink by a fractional factor to fit. Use
+scrolling for oversized windows. Fit the shell after an actual resolution or
+rotation change. Fullscreen bypasses both housings and uses the maximal fitting
+integer factor of the rotated native resolution, preserving portrait/landscape
+aspect rather than imposing Gizmondo's 4:3. Capture only the painted LCD.
+
+The existing show_fps option is shared by both devices and displays IPS in the
+bottom status bar during windowed gameplay. Reserve space so long status text
+cannot push it out of view. Hide it with the rest of the interface in fullscreen.
+The counter measures received game frames, not GUI repaints; static menus may
+show fewer frames. Do not add timing/total-frame diagnostic text to delivery.
+
+Validate QVGA/WVGA portrait and landscape, all four rotations, x2 at non-default
+DPI, control containment/non-overlap, stylus inverse rotation and source-aware
+held keys. Render the actual egui housing for visual review. Windows interaction
+and live game layout/orientation changes still need an emulator check.
+
+## 31. Targeted missing-API reporting and scrollable options
+
+Emulator options exposes log_unimplemented_apis, default true for both new
+and pre-existing configs. Saving applies the AtomicBool shared by Runner clones
+immediately, including suspended parents and running children. Append records
+to pockethle-unimplemented-apis.log beside pockethle-gui.log in the library root.
+Use launch/end records and missing-handler events with game, actual process
+path, DLL/API, timestamp, first four argument registers, caller, thunk, PID/TID
+and halt/return-zero action. Resolve friendly ordinal names when available.
+
+This is independent of the verbose all-API trace and its log-level filter.
+Capture registers only for actual missing calls when reporting is enabled;
+implemented hot paths must not gain four extra register reads. Do not classify
+intentionally registered constant stubs, ignored DLLs or handler errors as missing
+handlers. De-duplicate identical API/call-site events per process to avoid log
+flooding, compare metadata when thunk slots are reused, and count repeat calls
+in the process end record. Flush new events so a crash leaves useful evidence.
+No file creation or writes while disabled. An I/O error disables that process's
+sink and warns once in the normal log; it must not alter guest return behavior.
+
+Wrap the complete Emulator options editor, including keyboard bindings and
+Save/Cancel, in a vertical ScrollArea so the mouse wheel can reach lower options.
+Config tests cover default-on and persistence-off; reporter/dispatcher tests
+cover live toggling, deduplication, reused imports, arguments and halt semantics.
+
+VFSTEST v2 initializes both GlobalMemoryStatus output buffers before its NAND
+quota baseline and reports exact before/after RAM values. Keep the strict
+quota.nand_not_ram equality and all 103 checks; do not add a tolerance that
+conceals genuine NAND/RAM accounting defects. Windows v1's isolated quota
+failure was not reproduced in native ARM or the actual frontend runner here.
+The v2 report is needed to identify the direction and size of that variation.
+
+
+## 32. Desktop preferences, platform tabs and PocketPC directional controls
+
+LauncherConfig.upscale_filter stores a stable filter identifier, saved when the
+user selects a filter and restored on launcher startup. Old configurations and
+unknown identifiers fall back to GPU reconstruction. Keep all eight filter IDs
+stable; screenshots and fullscreen use the restored selection too.
+
+Library tabs use the same is_gizmondo_game classifier as the running device
+layout. Keep the details/selection restricted to the visible platform, show
+both tab counts and allow imports from an empty tab. Successful imports select
+the imported game's platform. No game files move when switching tabs.
+
+For PPC keyboard arrows apply the inverse user presentation rotation to the
+guest VK. A natively landscape framebuffer already has landscape coordinates,
+so its orientation must not be applied again to keyboard input. Pointer pad
+buttons instead rotate with the entire shell (natural orientation plus user
+rotation), then follow that same inverse presentation mapping. Their visible
+arrow and the matching host arrow key must agree. Action buttons retain their
+bindings; Gizmondo keys retain their existing behavior. Release held input on
+rotation or PPC framebuffer geometry changes. Preserve geometry-based checks
+for all four rotations with portrait and landscape native framebuffers.
+
+
+## 33. Wave loop break, CE power status and offline Winsock
+
+waveOutBreakLoop finishes the current iteration of the existing single-WAVEHDR
+loop without resetting PCM, pause state or live refresh. Shorten the loop end
+and all following pending cursors for that HWAVEOUT only. Do not publish DONE
+until playback reaches the shortened endpoint. Invalid handles return
+MMSYSERR_INVALHANDLE; a valid device without an active loop succeeds. Preserve
+Stuntcar's queued auto-reset event completions and CPAL driver-default buffering.
+
+GetSystemPowerStatusEx writes the 24-byte CE ARM structure, returning BOOL.
+Ex2 writes 56 bytes including ABI padding, returning 56; buffers larger than
+56 keep their extra bytes intact. Reject NULL, undersized, overflowing, unmapped
+and read-only outputs with zero and thread GetLastError=87 before writing.
+Status projects the host battery through kernel::power. Windows calls
+GetSystemPowerStatus; Android reads the sticky ACTION_BATTERY_CHANGED Intent
+without registering a receiver or requiring permission. A shared one-second
+cache is used unless fUpdate requests a refresh. Failed reads report unknown,
+never an invented critical battery. No-battery hosts report flag 128/percent 255.
+Backup battery is absent, optional telemetry is unknown. Successful calls
+preserve GetLastError. Android retains only application context and one JNI
+class reference, with no timers, listeners, workers or per-game resources.
+KernelState owns bounded power notification subscriptions. RequestPowerNotifications
+validates queue, filter and packet capacity and returns a unique process handle;
+StopPowerNotifications removes it (stale handles fail with GetLastError=6).
+PBT_POWERSTATUSCHANGE (4) tracks supply changes; PBT_POWERINFOCHANGE (8) sends
+POWER_BROADCAST with a 24-byte POWER_BROADCAST_POWER_INFO at offset 12.
+Only requested changes are queued. Full queues keep the latest change pending;
+CloseMsgQueue and process teardown release registrations. Existing frontend
+polling, message pumps and wait APIs service notifications; no new worker/timer.
+ReadMsgQueue now preserves messages on small/invalid buffers, returns BOOL FALSE
+with ERROR_TIMEOUT=1460, and cooperatively waits rather than inventing success.
+SDK Examples/SysMessages/SysMessages.h names LOWBATERY_MSG and CRITICALBATERY_MSG;
+the Developer Guide section 2.14 also spells BATTERY. Both spellings are accepted
+when registered, with one message ID chosen per severity to avoid duplicates.
+The existing HWND_BROADCAST message queue carries zero params, as the SDK sample
+uses only message IDs. Alert transitions are emitted once on entering low/critical,
+including low startup once a WndProc exists; recovery/charging rearms them. Unknown
+reads do not fabricate an alert or rearm. No forced shutdown is synthesized.
+CHARGERFAULT_MSG requires actual charger fault telemetry not exposed by the Windows
+power-status API; unknown AC status must not be mistaken for a charger failure.
+
+ws2.dll implements an explicit offline boundary, not network/Bluetooth play.
+WSAStartup fails directly with WSASYSNOTREADY (10091), without writing WSADATA.
+recv and WSACleanup fail with SOCKET_ERROR and WSANOTINITIALISED (10093).
+WSAGetLastError and WSASetLastError use separate per-thread Winsock storage;
+reads preserve the value and do not modify GetLastError. Never report recv=0
+for unavailable networking: zero means graceful peer EOF. Unknown networking
+APIs still enter the missing-API report; do not hide them behind DLL-wide stubs.
+
+SDK(3).zip developer guide sections 2.9 and 2.14 confirms CE Bluetooth APIs
+and cached GetSystemPowerStatusEx2 use. Bluetooth.cpp initializes Winsock 2.2
+for device discovery, but exchanges data via RFCOMM virtual COM/ReadFile.
+This archive does not include the platform winsock2.h or ws2 export library;
+do not invent ordinal mappings from desktop Winsock.
+
+## 34. General API completion and Gizmondo ROM exports (2026-10-09)
+
+CopyFileW is a dispatched operation, never a baked TRUE thunk. Vfs::copy_file
+opens the source with read sharing, checks actual host identity before truncating
+the destination, copies through VFS read/write, and observes RAM charging,
+read-only mounts, file leases and the 32 MiB Flash quota. Host quota preflight
+preserves an old destination on capacity failure. Other I/O failures during an
+overwrite can leave a partial destination; no transactional overwrite is promised.
+
+Registry values can be attached to a versioned JSON snapshot. Desktop and Android
+runners select registry-gizmondo.json or registry-pocketpc.json below their root.
+Load after attaching device RAM, before applying installer defaults; saved values
+win except InstallDir, which must follow the current installation. Child processes
+reuse the already attached shared store. Persist values and key display names,
+never process handles or RAM-charge objects. RegFlushKey validates HKEY and returns
+LSTATUS directly. Normal/error run termination also flushes. Temporary writes are
+synced then renamed on the same volume; corrupt input blocks launch and is kept.
+Concurrent emulator instances writing one registry snapshot are not coordinated.
+
+SetTimer stores independent timers keyed by (thread, HWND, ID); replacement resets
+only that timer's deadline. KillTimer really removes its timer; DestroyWindow removes
+associated timers. Preserve the existing 1 ms lower interval limit for CE games.
+Coalesce overdue intervals rather than generating bursts. WM_TIMER lParam carries
+TIMERPROC, and DispatchMessage calls it with (HWND, WM_TIMER, ID, MSG.time), restoring
+the existing call frame on callback return. Workers see only their own explicit
+timers; they still never receive synthetic window paint traffic. A blocking worker
+GetMessage uses the timer deadline to become eligible for the scheduler again.
+
+ws2-ordinals.json (79 exports) and btd-ordinals.json (83 exports) come from the
+supplied Gizmondo ws2.dll and btd.dll export directories. Aliases for implemented
+Winsock handlers use those ROM ordinals. These tables do not implement the APIs:
+Winsock remains the explicit offline boundary described above. Native Windows/
+Android Bluetooth, device discovery, RFCOMM virtual COM and the BTD driver context
+APIs are not delivered in this general-API patch.
+
+## 35. Bluetooth Classic SDK path and native transports (2026-10-09)
+
+The offline boundary in section 33 is superseded only when a Bluetooth backend
+exists. WSAStartup negotiates supported CE versions and validates/writes the 400
+byte ARM WSADATA before incrementing a per-process reference count. No-backend
+startup still returns 10091; recv without startup still fails with 10093. A direct
+socket recv is not implemented and returns 10038 after startup, never a fake EOF.
+The Windows host Winsock stack is initialized lazily, independently of guest refs.
+
+The supported game path is the supplied SDK Bluetooth.cpp: BT_MSG broadcast,
+WSAStartup, gethostname, WSALookupServiceBegin/Next/End, RegisterDevice("COM",
+index,"btd.dll",PORTEMUPortParams), CreateFile(COMn:), SetCommMask(EV_RXCHAR),
+WaitCommEvent, ReadFile/WriteFile, DeregisterDevice. Discovery runs on a host thread;
+pending guest I/O cooperatively retries with its call arguments intact and a
+scheduler deadline. Completed retries remove their deadline. Query output uses
+32-bit guest pointers and packed 30-byte SOCKADDR_BTH; short buffers report the
+required size without advancing the result index. Winsock errors remain separate
+from WinCE LastError. WS2 also has a resident module handle for dynamic imports.
+
+Bluetooth stream descriptions are VFS Device objects with access and share leases,
+so duplicated handles retain the real stream across process namespaces. Service
+registration generations have distinct lease keys: the SDK deregisters ports
+without closing its old handles, and these cancelled handles must not prevent a
+new COM4 registration. Deregistration/BT_MSG off closes host resources and makes
+old pending operations fail with 995. No bytes available means pending, not EOF.
+Synchronous COM writes retain their byte snapshot and offset across retries;
+native partial writes/backpressure must not truncate a packet or resend its prefix.
+
+Windows uses Bluetooth inquiry and nonblocking AF_BTH RFCOMM Winsock connections.
+Servers bind a dynamically allocated channel and publish an SDP service; closing
+the registration removes the SDP record and sockets. Android uses secure
+BluetoothSocket, bounded RX/TX queues, and separate connect/read/write threads;
+close cancels accept/connect and blocked queues. Its JNI class is captured from
+the caller before spawning the emulator, avoiding FindClass/class-loader failures.
+
+bluetooth_enabled defaults false. Emulator options exposes it on desktop and the
+Android settings screen exposes the equivalent switch. BT_MSG controls only the
+emulated service while this setting permits hardware access; it does not forcibly
+turn the OS radio on/off. Android requests scan/connect (or legacy location)
+permissions before starting an opted-in game. Denied permissions/radio off remain
+real errors. Two PocketHLE hosts agree on a stable service UUID per guest channel;
+an explicit SDK service GUID is honored. Real Gizmondo interoperability with its
+fixed physical RFCOMM channel is not verified or guaranteed by this mapping.
+
+Scope limits: general IP sockets are not implemented. Direct guest Winsock
+RFCOMM sockets on Windows are covered by §37. Raw BTD HCI/L2CAP/SDP driver exports, service/filter
+lookup queries, overlapped COM I/O, non-default MTU/quota requests, and UART modem/
+DCB control remain unsupported. EV_RXCHAR and mask reset are supported. Legacy REMOTE_DCB/KEEP_DCD
+flags are accepted for SDK compatibility; they do not expose modem/DCB behavior.
+
+pockethle-bt-test is an optional standalone native-radio diagnostic, never run by
+the GUI automatically. scan/server/client modes use the same transport and test
+a real two-way ping/pong on guest channel 2. Software tests cover the full SDK
+contract, invalid buffers, pending reads, mask cancellation, sharing/duplication,
+deregister/re-register, query sizing and separate error domains. Native Windows
+and JNI Rust modules have been type-checked; no physical-radio test or full
+Android APK build was possible in this environment. Hardware validation remains
+required before treating multiplayer compatibility as established.
+
+
+## 36. Desktop physical controllers
+
+The desktop frontend uses bundled, statically linked SDL2 (sdl2 crate 0.38.0).
+SDL's HIDAPI Switch driver initializes the Nintendo Switch Pro USB/Bluetooth
+protocol. Only SDL input/event subsystems are initialized: egui owns the window
+and CPAL still owns audio. SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 is required
+because egui's window is not an SDL window; actual guest/capture focus is gated
+by egui. SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 preserves position-based names.
+SDL_JOYSTICK_HIDAPI and SDL_JOYSTICK_HIDAPI_SWITCH are enabled before startup.
+A worker collects transitions every 4 ms and wakes egui; it ignores repeats,
+uses stick hysteresis (press 0.60 / release 0.35), and stops when the GUI drops
+its monitor. No controller polling or timing changes enter the guest kernel.
+Keyboard, pointer and controller holds remain independent. Multiple physical
+controls driving one guest VK are aggregated; release/disconnect cannot cancel
+another source. Focus loss, settings and run lifecycle release guest keys.
+Directions use the existing PocketPC inverse rotation.
+
+LauncherConfig.gamepad_bindings is an independent persistent map of physical
+control names to GuestButton. Missing legacy fields receive defaults; explicitly
+empty maps stay empty. Capturing a control moves it to the selected command.
+Keyboard bindings are preserved. Settings shows connected devices, selects the
+first automatically, allows choosing another and resetting/removing bindings.
+Face labels identify positions and Switch/Xbox lettering. D-pad and left stick
+are mapped by default; right stick and additional buttons can be captured.
+Connection is managed by the host OS. This does not depend on the emulated
+Gizmondo Bluetooth setting. Actual Switch Pro hardware validation remains a
+user-side check. Native virtual SDL controller tests verify queued press/release
+without a physical controller. Capture updates the settings draft when an event
+arrives, so it survives UI redraws; a last-input indicator gives immediate user
+feedback without writing probe logs. Generic unmapped joysticks have raw button,
+axis and hat capture; normalized controller events are not duplicated by their
+underlying joystick events. CMake 4 users set CMAKE_POLICY_VERSION_MINIMUM=3.5
+when building SDL's bundled sources. Deliver raw console commands, not BAT/CMD scripts.
+
+## 37. Guest Winsock RFCOMM sockets
+
+ws2/sockets.rs registers socket/bind/listen/connect/accept/send/recv/select,
+closesocket/shutdown/ioctlsocket, options and local/peer address queries as
+stateful handlers. Handles are process-local IDs; native socket IDs never reach
+ARM. Windows uses real AF_BTH/RFCOMM sockets, always nonblocking internally.
+Guest blocking waits yield via the existing scheduler; receive/send timeouts
+and select deadlines persist across retries. Partial sends return their actual
+byte count. No-data returns WOULD_BLOCK/waits; zero receive means real EOF.
+FD_SET is count plus 32-bit IDs, max 64; readiness polling does not consume data.
+Pointers and address outputs are validated before accepting/consuming data.
+
+SOCKADDR_BTH on ARM/CE is 40 bytes: family at 0, u64 address at 8, GUID at 16,
+port at 32. Host padding differs and must be translated. Inquiry now returns
+40-byte addresses too; 30-byte packed and 32-byte caller layouts remain readable.
+Socket options go to the native provider; TCP-only options on RFCOMM may return
+WSAENOPROTOOPT rather than fake success. FIONBIO changes guest semantics only.
+Startup refcounts and WSA errors stay per process/thread. Final WSACleanup and
+process teardown drop sockets; disabling the shared Bluetooth service closes
+native sockets in all processes through weak registrations. No strong cycles.
+
+WSALookupServiceNextW preserves the caller's buffer capacity on success; it
+only reports the required size on WSAEFAULT. Chicane's ARM inquiry loop
+initializes its 1024-byte capacity once outside the loop. Shrinking that DWORD
+after a short device name makes the next longer result fail and prematurely
+ends inquiry. The Rust regression enumerates increasing names with one shared
+capacity; tools/bttest/chicane-inquiry-replay.py reproduces this branch with
+the supplied game executable and controlled API responses, without hardware.
+
+Chicane first opens BTH1: (CreateFileW, OPEN_EXISTING, share=0) and sends
+DeviceIoControl 0x01012120 with zero input/output sizes. Stop is 0x01012124.
+Both are FILE_ANY_ACCESS controls. Its actual ARM initializer at 0x2d264 returns
+false before gethostname if either CreateFile or the start IOCTL fails; the
+constructor's ASCII "Unknown" then remains the contestant name. BTH1 has a
+shared open description/lease, process duplication, sharing checks and ordinary
+CloseHandle/close_all cleanup. Closing the handle alone does not stop the driver;
+the explicit stop closes the shared service's ports/sockets. Start checks the
+user's allowed gate and backend readiness, then enables the emulated driver;
+it never forces the physical radio on. Success preserves LastError; disabled
+permission returns 5, absent/not-ready backend 21, invalid payload/output pointer
+87 and unsupported control/stream operations 50. Bytes returned is zero.
+
+Raw-socket providers exist on Windows and Android. Android's JNI JavaSocket
+uses RfcommHost, with nonblocking guest operations and worker-owned BluetoothSocket
+connect/accept/read/write. Chicane calls socket(AF_BTH=32, SOCK_STREAM=1,
+BTHPROTO_RFCOMM=3); its inquiry uses LUP_CONTAINERS and name/address results,
+so implementing only the SDK COM example does not cover it. Explicit guest
+GUIDs become Android service UUIDs; otherwise the stable PortParams UUID maps
+logical guest channels (including SDK channel 2) to Android SDP services. Windows
+raw listeners publish that UUID via WSASetService; clients resolve it with port=0,
+so Android's allocated physical channel is usable by Windows too. Listeners remove
+SDP registration on Drop. Both COM and raw Windows hosts acquire a shared radio
+visibility lease; its refcount is synchronized with restoration of prior radio
+states on last close. Radio handles and failed-start leases are released too.
+Original-console physical-channel interoperability is outside this mapping.
+Windows raw sockets require authentication, as Android's secure sockets do;
+Windows may require pairing in system settings before the game's connect. There are at most 64 registered endpoints, 8 unclaimed peers
+per listener, 64KiB receive and 16 x 4KiB transmit queues per active connection.
+MSG_PEEK and readiness do not consume input; SO_ERROR exposes asynchronous
+connect failure. Socket buffer size options are advisory, capped at 64KiB;
+TCP-only options report WSAENOPROTOOPT. Android has no Bluetooth half-close:
+shutdown gates the requested local direction; SD_BOTH closes the native socket.
+JNI global references belong to each endpoint and are released on Drop.
+closeAll gates late creation, removes endpoints before closing them to avoid
+lock inversion, closes unclaimed peers, interrupts workers and clears queues.
+GameActivity destruction also closes COM sockets and cancels inquiry. Retained
+context is application-only; the Activity used for discovery UI is weak.
+Android12+ requests BLUETOOTH_ADVERTISE alongside CONNECT/SCAN. Hosting opens
+Android's consent dialog for 300-second discoverability; no radio/consent bypass.
+Inquiry waits for ACTION_DISCOVERY_FINISHED (15-second cap), rather than checking
+isDiscovering immediately after asynchronous startDiscovery. Receivers are
+unregistered in finally and closeAll wakes an outstanding inquiry.
+General IP sockets, WSA event/async APIs and SDP service queries are outside
+this pass. Physical multiplayer tests remain required. The optional
+pockethle-bt-test socket-server/socket-client modes exercise real channel-2
+RFCOMM sockets and ping/pong on two Windows hosts without changing game behavior.
+
+CRT _set_new_handler and _query_new_handler store/return a process-local callback;
+C++ set_new_handler has a separate callback slot. They must not be constant
+thunks. This pass does not change the existing allocator's OOM callback policy.
+
+
+## 38. Gizmondo CAM1 camera and host capture
+
+The supplied Gizmondo SDK camera sample uses CreateFileW("CAM1:") and
+DeviceIoControl HAL functions 2101..2106 (METHOD_BUFFERED, FILE_ANY_ACCESS).
+SETFORMAT/GETFORMAT transfer two SIZE records: capture 640x480, preview
+positive multiples of 8 up to 640x480. VINFRAMEINFO is 16 bytes (width, height,
+frame count IN/OUT, timeout ms). Preview is bottom-up little-endian RGB565;
+still capture is 640x480 planar Y/U/V I420, using limited-range BT.601. SDK
+states YUV420 without explicitly documenting chroma plane order; physical
+Gizmondo parity for I420 remains unverified. No proprietary SDK code is shipped.
+
+camera.rs owns a shared device and a latest-frame mailbox backend. Hardware
+frames never expose host pointers. Preview delivery is limited to 20fps per
+shared device. A serial is not consumed twice; returned frame count counts
+delivered frames. A pending guest request yields through the scheduler, with
+its timeout retained by (thread, thunk, SP). timeout 0 polls and returns 1460.
+Invalid guest buffers are checked before consuming the frame. Stop and final
+handle close release capture; duplicate/cross-process VFS handles retain the
+same device and sharing lease. Disabling the service stops capture across
+processes. Service stores the device weakly, avoiding a capture lifetime cycle.
+Undocumented 2107 GETTHREADS / 2108 WRITE / 2109 READ and overlapped requests
+return ERROR_NOT_SUPPORTED rather than fabricated success.
+
+Windows uses Media Foundation on a dedicated MTA thread. Only a bounded latest
+RGB frame reaches the guest; an agile COM reference permits Shutdown to cancel
+a pending reader when stopped. RGB32 signed stride is handled (including
+bottom-up contiguous buffers). Native geometry is resampled to guest geometry.
+Android uses Camera2 and YUV_420_888 ImageReader with row/pixel strides and
+crop handling. JNI stores JavaVM/GlobalRef before launching the emulator.
+CameraHost prefers the rear camera; Windows selects the first enumerated
+webcam. There is no camera-selection UI in this pass. camera_enabled defaults
+false and is exposed under Emulator options / Android settings. It grants
+permission to the driver, and does not start capture by itself. Android requests
+CAMERA runtime permission before opted-in game startup. Denial is a real error.
+Pause releases physical capture; resume reopens wanted sessions. Generations
+close stale asynchronous callbacks, and all Images are closed in finally.
+
+Tests cover buffers, formats, colors, errors, retries/deadlines, preview cadence,
+duplicate lifetimes, and actual ARM CAMTEST execution with synthetic frames.
+The optional tools/camtest ARM package writes CAMTEST.TXT, a RGB565 BMP preview
+and an I420 capture to Flash Disk. Native Windows and JNI integration were
+Rust type-checked. Android logging alone was omitted in a temporary Linux
+validation harness; production logging was retained. No physical webcam/mobile
+camera test or Android APK build was possible here. CAM1 support does not
+implement PocketPC/DirectShow camera interfaces or undocumented sensor controls.
+
+
+## 39. Catapult continuous camera preview and mixer cleanup
+
+Catapult's supplied ARM image reads CAM1 successfully but clears its
+acquired-frame flag when the tracker returns zero markers. Its render path
+therefore uploads a camera texture only after a detection. A controlled
+white/marker/white input reproduced this: zero updates outside the marker
+interval, 33 uploads within it. This is a game-code compatibility repair,
+not a camera-driver, scheduler or GLES cadence change. pocket-pe recognizes
+the entire 48-instruction routine suffix in ARM executable sections and
+replaces only the flag-clearing STRB with an ARM NOP in the loaded copy.
+On-disk files, marker counts and tracking transforms remain unchanged.
+Unknown image versions do not receive the repair. Never match by game name,
+absolute VA, or a short opcode pair; keep negative-signature/idempotence tests.
+Temporary camera/texture probes belong only to the local validation runner
+and must not be distributed.
+
+Chicane's cleanup calls coredll mixerClose(NULL). No mixerOpen handles are
+currently issued: mixerClose rejects every supplied handle with
+MMSYSERR_INVALHANDLE (5), preserving GetLastError and never closing a wave
+or VFS handle. This implements cleanup validation, not the full WinMM mixer
+family; mixerOpen/line/control APIs remain outside this patch.
+
+
+## 40. CAM1 preview row orientation
+
+The Gizmondo SDK Camera sample supplies -height to CreateBltDIB, which negates
+it again: the resulting RGB565 DIB has positive height (bottom-up storage).
+The initial CAM1 implementation incorrectly sent top-down preview rows.
+A four-color host frame reproduced an upside-down Catapult camera view while
+menu text remained upright. Reverse output rows only in camera::preview;
+columns retain their order, native Windows/Android Frame RGB stays top-down,
+and still-capture I420 retains its previous layout. Do not rotate the GLES
+framebuffer, apply a game-name exception, or reverse host buffers globally.
+This shared CAM1 ABI fix applies to Agaju's preview too; its attached executable
+requests a 64x64 preview format. Its full gameplay assets were not attached,
+so physical Agaju validation remains user-side. The CAMTEST BMP now declares
+positive height to agree with the driver's bytes; older CAMTEST builds may
+save a vertically inverted BMP even though their API checks pass. Tests check
+all four preview corners and preserve left/right and capture orientation.
+
+
+## 41. Colors multiplayer endpoint, identity and 64-bit time
+
+Colors uses the historical host us.mygiz.gizmondo.com and POST route
+/applications/games/colors/open/command.do. LauncherConfig carries
+colors_server_url and colors_terminal_id, both empty by default; preserve
+serde defaults and the matching Android Kotlin JSON keys. Desktop and Android
+apply configuration only for Gizmondo after registry persistence is attached.
+The URL is an HTTP(S) origin, without a path, credentials or query.
+
+Route only that host AND route when WinINet starts the backend request. Keep
+the guest RequestSpec unchanged, clone the outgoing spec, update port/secure
+flag, and drop stale Host headers. Other services are not redirected.
+KernelState owns the route; do not introduce a process-global endpoint.
+
+HKLM\GTShell\TerminalID is the player identity. Empty launcher ID preserves
+an existing value; first launch generates and immediately flushes one to the
+installation registry. Explicit ASCII alphanumeric, '-', '_', '.' ID overrides
+it persistently. Separate players require distinct libraries/registries or IDs.
+Seed GNS as http://us.mygiz.gizmondo.com/ when absent, and migrate the old
+bare-host seed. Colors f41e4 extracts the host between URL slashes: a bare
+host produces an empty InternetConnectW server. Preserve other GNS values.
+Never regenerate identity every boot.
+
+LauncherConfig.gprs_enabled defaults to true, including older JSON configs.
+Desktop and Android set the per-process data gate on Gizmondo launch. For a
+Gizmondo process with the data option configured, HWND_BROADCAST / registered
+GPRS_CONNECT receives
+registered GPRS_STATUS, wParam=0x1f9c and lParam=1 when data is enabled and a
+host HTTP backend exists; disabled/disconnect returns 0x1f9d and 0. This is
+transport availability, not proof that the server is reachable. Actual HTTP
+errors remain real. Do not change the registered-message hash or pretend to
+connect the historical cellular network. Other processes retain ordinary PostMessage behavior. Colors f39a0 waits on this shell notification
+before InternetConnectW; missing it leaves Logging in indefinitely.
+
+Register coredll.dll/_atoi64 (ordinal 1418 is resolved by the existing ordinal
+map). Parse the signed decimal prefix and return the full i64 register pair
+R0 low / R1 high. Timestamps exceed 32 bits; reusing atoi truncates them.
+Overflow is deterministic saturation; this is not a claim about undefined
+legacy CRT overflow. Keep unrelated CRT handlers unchanged.
+
+Regression tests exercise configuration serialization, identity persistence,
+route scoping, TLS/port metadata, signed 64-bit values, real WinINet POST
+submission, fragmented reads and cleanup. Original Colors ARM component tests
+live in the separate server project and require the user's executable. Windows
+desktop and Android packaging and a full interactive Turf War session are not
+validated by a Linux CLI boot or component-parser success.
+
+
+## 42. Desktop Gizmondo options navigation
+
+The desktop Settings menu has Emulator Settings followed immediately by
+Gizmondo options. Screen::GizmondoOptions renders GPS, GPRS/data, Colors server/ID,
+Bluetooth and camera controls; Screen::Settings renders general emulator
+options and keyboard/controller bindings. Both views edit a full LauncherConfig
+draft and share Save/Cancel persistence, so saving either preserves fields
+from the other. They have separate scroll IDs. Only the general settings
+screen participates in keyboard/controller binding capture; opening Gizmondo
+options releases held keys and clears pending captures. GPRS/data is saved through
+the same draft and takes effect on the next launch. Android JSON mirrors its
+boolean default, while this menu organization applies to the desktop launcher.
+
+## Windows and Android fixed GPS position
+
+Gizmondo options exposes an explicit simulated fixed GPS setting on Windows only,
+with decimal latitude [-90,90] and longitude [-180,180]. Android exposes the same simulator in its separate Gizmondo menu. LauncherConfig persists
+gps_fixed_enabled (default false), gps_fixed_latitude and gps_fixed_longitude.
+At the next Gizmondo launch the desktop runner validates the coordinates and
+sets the per-VFS gps::Service override, enabling GPS1 independently of the host
+GPS permission checkbox. Host consent preparation is skipped while this mode is
+selected. Android applies the same per-VFS override before GPS1 opens and skips real GPS permission requests while using it (other features may still require location permission for legacy Bluetooth). The override is never
+installed globally and therefore does not leak between emulators.
+FixedCapture creates a new current Unix timestamp at each read; existing packet
+serialization supplies the GPS1 1972 clock and signed coordinates. Horizontal
+error is an explicit simulator value of 5 m; speed is zero. Altitude and satellite
+data remain unknown. Turning off simulation restores the ordinary host GPS
+choice at the next launch. Invalid stored coordinates fail the launch clearly.
+Kernel tests cover no-host operation, validity, coordinate ranges, fresh clock,
+permission revocation and restoring the host path. Launcher tests cover backward
+compatibility and persistence of the simulator settings.
+
+Validation: four kernel GPS tests and all 38 launcher-library tests pass. The
+patched Colors executable also reaches Turf War's map using FixedCapture at
+Sydney (-33.8688,151.2093), with no host GPS backend installed. The actual local
+HTTP server receives precisely these coordinates. Map tiles are fixtures; the
+Linux native game test does not compile or exercise the Windows settings UI.
+Desktop UI/runner syntax is checked separately; a Windows build remains to run.
+
+GPS diagnostics now use the standard launcher INFO log, not just RunOutcome's
+UI summary. Desktop startup records gizmondo/host/fixed settings, and the Windows
+fixed override records activation. GPS1 records open errors and read-state
+transitions (error, initialized, validated, GPS1972 time and horizontal accuracy).
+Unchanged reads do not repeat the diagnostic. No satellite counts are fabricated.
+These diagnostics do not establish the cause of a user's blocked validation
+until their resulting logs and server clock/version are available.
+
+Colors large map responses: native string construction calls vsprintf with the
+entire XML as its format. A silent 16 KiB format scan cap truncated a 96,824-byte
+getmapview response, losing closing XML/CDATA and producing Server Error after
+Retrieving map data. Unbounded narrow CRT format/string scans now stop at NUL,
+unreadable memory or the 32-bit address boundary, without arbitrary 16/64 KiB
+limits. Explicit destination capacities and bounded string operations remain.
+Regression checks 100,026-byte strlen/strcpy/vsprintf and a strstr match after
+100,000 bytes; 14 string tests and printf precision regression pass.
+Native Linux Unicorn run with patched Colors, production fixed GPS service,
+actual local HTTP and saved real OSM GIF now renders the Turf Wars map: XML
+96,824 bytes, GIF 62,693 bytes. Requested GPS coordinates were
+45.62191112730281, 6.773974779758014; replayed GIF depicts Paris, so this test
+verifies payload handling rather than live OSM rendering at those coordinates.
+No production CLI adapter or server change. Windows desktop build remains
+to run; no claim of Windows UI or physical Synology execution.
+
+
+## Android cumulative update (October 2026)
+
+Android library/settings activities are portrait; gameplay is immersive sensor-landscape
+with no settings/FPS/backend panels. Stop waits for the native worker and audio readers
+before returning to the library, preserving registry/save flushes and JNI session lifetime.
+Audio generations prevent a paused reader from restarting alongside its replacement.
+The game surface occupies a separate center rectangle; independent multitouch child
+buttons live in side rails. Actions are LEFT, D-pad RIGHT, shoulders above each rail.
+Five traced native function icons match the desktop skin; the fifth sends VK_F11.
+Physical keyboard/controller maps use the shared stable config names and are editable
+in a separate settings submenu. Explicitly empty bindings stay empty. F10 captures
+actual GL output after filter/rotation, without introducing a gameplay settings bar.
+
+Gizmondo launch forces 320x240, preserves the SD-card layout, and mounts writable
+library/flash at \Flash Disk. It applies fixed GPS, GPRS/data, Colors origin/identity,
+Bluetooth and camera permissions through the existing native adapters. PocketPC keeps
+its configured guest dimensions and presentation rotation. Android DTO saves preserve
+the entire incoming JSON alongside edited fields, including PC controller/logging fields.
+Rename uses Library::rename_game and never changes IDs, paths or save locations.
+
+Display scale android_display_scale defaults to 0 (fit); 1..4 are native pixel multiples,
+clamped to the available center surface. Never change guest dimensions for zoom.
+DisplayGeometry supplies the same integer rectangle to GL, stylus mapping and readback.
+All eight desktop filter IDs are used: exact reconstruction/bicubic/Lanczos shader,
+reference three-pass SMAA and lookup textures, xbrz-rs 0.1.0 at internal x3, bilinear,
+nearest. SMAA/xBRZ work only on fresh snapshots; cached textures redraw on resize.
+GLES 3 is required. Shader/FBO failures are reported, never silently mislabeled.
+
+Native packaging enables Unicorn and video-static by default. No successful gameplay
+fallback to the trace-only Stub. Build scripts use per-target NDK CMake wrappers,
+pinned FFmpeg 8.0.1 (same codecs as desktop), compiler-rt builtins and 16 KiB ELF
+alignment. Never enable Unicorn arch_all. No global Cargo target configuration.
+Gradle preBuild rejects missing bridges; ELF and APK alignment/signature checks run
+in the build scripts. The dedicated Android workflow is manual; CI also builds the APK on main pushes and pull requests. See docs/ANDROID-BUILD.md.
+
+Validation: all Kotlin sources type-checked against Android 14 framework and actual
+AndroidX dependencies/generated R; AAPT2 compiles/links resources; 240 display
+configurations pass inverse touch/corner/letterbox checks; 28 headless Mesa GLES
+renders check seven GPU modes in all rotations, including all three SMAA passes.
+JNI Rust type-check (Linux, no native/default features) and 38 library tests pass.
+No Android ABI .so, full Gradle/D8 APK, physical phone or Android Turf Wars session
+was built/run in this environment. These remain required integration checks.
+This UI/build update did not add a general CLR/.NET CF backend. Android raw
+Winsock RFCOMM was subsequently added for Chicane; see section 37.
+
+Android peripheral software checks: 4 kernel GPS + 1 GPS ABI, 6 kernel camera + 6 camera ABI and 3 Bluetooth serial tests passed. These do not validate Android physical sensors or Bluetooth radio.
+
+COREDLL `_wcsrev` reverses 16-bit wchar_t units in place, returns its input address, leaves NUL/guard bytes intact and propagates invalid memory access. Two targeted tests cover empty/null, odd/even lengths, unaligned addresses, non-ASCII/surrogate units and page boundaries.
+
+Android validation update (2026-10-10): both release native ABI builds passed with NDK r28c, real Unicorn and static FFmpeg. Full Gradle/Java/Kotlin/D8 assembleDebug succeeded with Build Tools 35.0.0 explicitly selected. APK v2 signature, zipalign 16 KiB, both packaged ELF alignments/JIT symbols and assets verified. No physical-device launch, camera/GPS/radio or Android Turf Wars session was executed. pkg-config is required by Unicorn configure; native script now checks it before compilation.
+
+### Android presentation and documentation invariants
+
+Project documentation and Android user-facing text are maintained in English.
+The portrait game library and separate settings menus precede immersive landscape
+sessions. Gizmondo action buttons remain on the physical right, D-pad on the
+physical left, with L/R above the corresponding groups; gameplay layout is LTR
+independently of device locale and landscape rotation.
+
+`DisplayGeometry.kt` owns the integer viewport shared by GL output, screenshot
+readback and inverse touch mapping. Auto selects the largest positive integer
+native-size multiple that fits the game area. Explicit factors are capped at
+that integer; unused pixels form letterboxes. Gizmondo always uses native 320×240.
+An undersized viewport clips at ×1 rather than fractionally resizing. Keep these
+rules synchronized with `docs/ANDROID-BUILD.md` and Android settings labels.
+
+### Android child processes and RAM/VFS diagnostic parity
+
+The Android session runner enables generic CreateProcessW and drives each child
+on its own host thread, using the same shared handle domain, VFS leases/object
+store and MemoryDivision as its parent. Child setup acknowledges readiness before
+the parent commits PROCESS_INFORMATION and releases the startup gate. Command
+lines, CREATE_SUSPENDED, remote thread controls and descendants retain the core
+contracts. Keep the original SD-card mount root when launching a nested executable.
+SDCreateProcess retains the card-bound, preserved-parent foreground handoff.
+
+Only the foreground process consumes UI input and publishes frames/audio. Stop
+is shared by all jobs, including children waiting for startup; session completion
+joins all descendants. Drop each emulator and refund its private RAM, then publish
+its process completion BEFORE joining its children. Otherwise an orphan waiting
+for that parent times out. Do not announce process completion before RAM teardown.
+
+The previous Android runner left process_launch_enabled false. Executing VFSTEST
+with that configuration reproduces all 24 failures in the supplied Android report,
+including the later rename/delete/quota failures. The enabled runner passes all
+103 checks twice with complete cleanup; RAMTEST passes 132 checks and the separate
+process, orphan, DLL and dependency reports. These are actual ARM programs driven
+by the Android Rust runner on a Linux host, not Android APK/VM/device execution.
+Keep that validation distinction explicit. No shared Windows kernel/VFS behavior
+was changed to compensate for the Android launcher omission.
+
+### Temporary Android Colors registration probes
+
+The Android runner installs register-only observers when the loaded executable
+matches complete registration/user-parser signatures, the XML callback entry
+and the local TWPlayerValid branch from the supplied Colors image. Unknown
+images are untouched. These observers distinguish XML-result, profile-result,
+registration rejection, the TWPlayerValid setter and accepted completion.
+They do not set flags, skip instructions, alter registers or suppress errors.
+Remove these temporary Android probes after identifying the device failure.
+
+Cpu::add_register_trace is an optional non-stopping ARM diagnostic capability;
+Unicorn owns these hooks in the same list as other code hooks so unmapping
+removes them. No desktop caller installs them. Preserve --watch stop semantics.
+The CPU regression verifies that an observed ADD executes and retains its
+result, with only the subsequent ordinary hook stopping execution.
+
+The user's Android HTTP/server logs show getuserinfo ok, dissolvegang rejected
+for no membership, removeplayer ok, NoSuchUserException, and setuserinfo ok.
+All response bytes reach the guest. This establishes the reset loop, not why
+the registration callback fails. Replaying the original ARM setuserinfo
+callback with a generated server response reaches the TWPlayerValid setter;
+the test intercepts that setter, so it does not validate persistent config.cfg.
+Do not claim that local save failure is the immediate cause without the traces.
+
+The corrected matcher uses the runner's retained PE image, not Process.image:
+the kernel deliberately frees section data after mapping. The October 10 device
+trace reaches the accepted registration path (profile result 1). Follow-up
+observers distinguish the post-registration TWPlayerValid check at 0xdd930
+from the network error path, and observe SaveFile read/Character lookup/write
+and config-save calls. A write return is observed without asserting its ABI
+or persistent success. The local validation failure path selects
+TW_UNKNOWN_ERROR at 0xdd948; it has not yet been observed on the device.
+
+### Android on-screen control feedback
+
+GizmondoControls supplies independent StateListDrawable backgrounds: a blue
+highlight lasts until release/cancel. Clear platform background tint so themed
+buttons do not obscure that highlight. Virtual key ACTION_DOWN requests one
+30 ms vibration per newly held key (amplitude 180 where supported, default
+amplitude otherwise, including API 24/25); do not repeat it during holds or on
+release. Respect Android's system/view haptic settings and preserve split multitouch
+and guest-key reference counting. Exit uses normal Android touch/click handling.
+releaseHeldInput clears child pressed states as well as held guest input.
+
+Android AudioTrack pulls use approximately 10 ms of whole PCM frames, with a
+requested effective output buffer of 20 ms (clamped by Android).
+Do not restore a fixed 4096-sample pull: Colors submits one 8192-byte mono
+16-bit live loop, so full-turn pulls hide progress from its circular mixer.
+The regression demonstrates unchanged modulo position for full-turn pulls,
+then intermediate positions and updated PCM with 220-sample pulls at 22050 Hz.
+This test validates the clock/refresh mechanism, not physical Android SFX.
+
+Android audio allocates at least getMinBufferSize, then calls setBufferSizeInFrames
+to limit the effective queue; log the actual frame count and requested/selected
+performance mode rather than claiming a guaranteed latency. Request LOW_LATENCY
+only on API 26+ (minSdk remains 24), and use audio thread priority. Keep the
+10 ms whole-frame pulls that preserve Colors live-loop cursor progress.
+
+Android AudioTrack uses AudioManager's reported output sample rate, falling back
+to getNativeOutputSampleRate, then the guest rate. AudioResampler converts PCM16
+with a rational source position and retained last frame across JNI pulls;
+never reset interpolation phase at each chunk. Preserve guest-format 10 ms
+pulls and guest playback cursors; only host PCM is converted. Silence lengths
+and AudioTrack buffers use output frames. Tests in tools/check-android-audio-resampler.kt
+cover known interpolation, stereo, bypass and whole-vs-chunked conversion/frame
+counts for 22050/44100/48000 Hz. Run with kotlinc against AudioResampler.kt.
+Device evidence before this change: 22050 Hz, 660 buffer frames, performance=0;
+physical low-latency acceptance and perceptual delay remain to be verified.
+
+The Android feeder must re-query nativeAudioFormat throughout playback. FIFA
+GZGA200024 launches AUTORUN.EXE through SDCreateProcess; foreground audio taps
+can therefore change independently of the Activity/session. Rebuild AudioTrack
+and the streaming resampler when the advertised format changes (including 0
+while the child is not ready). Flush old queued PCM. Verify format again after
+a JNI pull to discard a chunk received across a foreground-format transition.
+Do not configure output once from the launcher's first stream and keep using
+that format for every child. A compiled host harness executes the actual
+startAudio body against fake Android APIs and verifies 44100 stereo -> 22050
+mono reconfiguration, pull sizes, output, stale-chunk discard and release.
+The supplied FIFA log proves child launch + child 22050 mono open; it omits
+the initial AudioTrack format, so do not claim a measured pitch ratio from it.
+
+
+### CI build prerequisites (October 2026)
+
+CI pins Rust 1.90.0 so formatting and compilation use the same toolchain.
+Keep rustfmt checks and -D warnings: without video-static, DirectShow packets
+are only consumed, so Packet has a feature-specific dead_code allowance.
+The Unicorn CLI check reproduces that warning as an error before the fix.
+Linux workspace/desktop jobs must build pinned static FFmpeg before Cargo.
+Windows builds FFmpeg with the existing MSVC PowerShell script and the actual
+MSYS2 action output path; preserve LF checkout for Bash scripts. Do not use
+MinGW libraries with the MSVC Rust target. Android CI uses the existing native
+and APK scripts (NDK 28.2.13676358, API/build tools 35, cargo-ndk 3.5.4),
+including both ABIs, static video, ELF/APK alignment and signature checks.
+The YAML/dependency/shell checks and local core validation do not establish
+a successful GitHub-hosted Linux, Windows or Android workflow execution.
+Android native script merges global RUSTFLAGS into its target-specific linker
+flags and unsets the global variable for Cargo; otherwise CI's -D warnings
+overrides the 16 KiB ELF alignment arguments.
+Local checks: rustfmt and strict Unicorn CLI check pass; core/CPU/kernel library
+tests pass. The actual Kotlin feeder harness still rebuilds output across a
+44100 stereo -> 22050 mono transition with the requested buffer now 20 ms.
+
+CI log follow-up: generate RAMTEST/VFSTEST ARM PE fixtures with the checked-in
+Python scripts before workspace test or clippy --all-targets compilation;
+include_bytes requires them even when no tests run. Install clang/lld for this.
+SDK setup must explicitly request platform-tools rather than the removed tools
+package. CMAKE_POLICY_VERSION_MINIMUM=3.5 permits bundled SDL's older CMake
+minimum on CMake 4 Windows hosts. Keep Cargo cache and artifact paths under
+target/cargo, separate from FFmpeg sources under target/native. Clippy remains
+advisory (the original job already had continue-on-error); report its lints as
+warnings and tolerate unknown version-specific Clippy lint names. Normal build
+and test jobs retain global -D warnings. These fixes target the supplied
+GitHub log; full hosted workflow validation still requires a fresh run.
+
+Android Unicorn bindgen cross-compilation: host libclang must use the NDK
+sysroot, API 24 target and ABI-specific system headers. The native build script
+sets BINDGEN_EXTRA_CLANG_ARGS_<underscored-target> separately for arm64-v8a
+and armeabi-v7a; this avoids /usr/include/stdint.h and missing Linux multiarch
+headers. ARMv7 uses Clang target armv7a-linux-androideabi24 and NDK header
+directory arm-linux-androideabi. Quote paths for Bindgen's shlex parser.
+These variables are passed only to the individual cargo ndk invocation;
+Windows/Linux host builds retain their own headers. A host shell harness
+checks both actual script invocations, paths with spaces, warning flags and
+16 KiB linker alignment. It does not compile Android binaries or an APK.
+
+### Live output and MAS volume controls
+
+Colors calls waveOutSetVolume with device ID 0 for the output level, and its
+original ARM MAS volume wrapper (0xa5978 in the supplied image) sends packed
+16-bit left/right levels through MASG_SET_VOLUME (0x001d1028). Both previously
+returned success without changing output PCM. Apply gains when rendering, never
+when submitting or refreshing buffers: queued PCM and live wave loops must
+respond immediately, and muted streams must keep advancing their cursors.
+
+AudioEngine retains the output-device level for existing/future waveOut opens.
+A waveOut handle sets only that instance; device ID 0 replaces all instance
+levels and controls MAS/legacy/HSS output through the same emulated device.
+GetVolume returns the applied packed value; unknown handles and null output
+pointers return MMRESULT errors. WAVEOUTCAPS advertises volume/LR volume.
+Reset preserves volume while dropping that stream's PCM. The mixer is shared
+by CPAL desktop output and Android AudioTap; host system volume is untouched.
+
+MAS volume belongs to MasPlayback, shared with imported aliases and retained
+before START or after STOP. Each newly queued MAS stream inherits it, and
+SET_VOLUME updates already queued PCM. Keep VFS GET_VOLUME replies synchronized
+with the request. Gain changes do not reset phases, queues, callbacks or clocks.
+Tests cover live-loop mute/restore, reset/new-open inheritance, independent L/R,
+MAS queues/aliases, and actual dispatched WinMM/MAS calls plus PCM output.
+The supplied Colors ARM wrapper is replayed separately to verify its IOCTL
+encoding. Full game-menu playback and native Windows/Android builds require
+the complete game assets and target-device checks.
+
+
+### Launcher controls, position fill and shared executable information
+
+The desktop binding editor uses three columns (control, keyboard, controller).
+Each assignment list has its own bounded horizontal scroll area and unwrapped
+labels; capture buttons stay below that list, outside the scroll. Retain stable
+IDs per guest button and the existing key/controller capture and removal rules.
+A headless egui harness runs the actual editor with 80 keyboard and 30 controller
+assignments at 480, 800 and 1200 pixel widths and checks single-line labels.
+
+Android control feedback uses a 30 ms pulse with amplitude 180 when supported;
+check the system touch-feedback setting and the view's haptic flag first.
+Declare VIBRATE. Older devices use the duration API; missing/failed vibrators
+fall back to LONG_PRESS. Keep feedback on new ACTION_DOWN only.
+
+The Fill button beside the manual GPS preferences requests coarse/fine consent
+if neither permission is granted. DevicePositionRequest uses the newest valid
+cached GPS/network/passive fix (GPS requires fine consent), or subscribes to
+active GPS/network providers for at most 20 seconds. Success fills and persists
+both coordinates and displays the original fix timestamp; an old cache is not
+presented as a newly measured fix. Filling does not enable fixed GPS mode or
+change game GPS sessions. Stop/timeout/success remove all listeners; canceled
+or invalid/late updates never write coordinates. No Google services dependency.
+
+GameAnalysis and analyze_game now belong to pocket-library::analysis; desktop
+and Android use the same binary/resource scan and evidence sections. Keep
+VERSIONINFO versions and company distinct from the user-edited library title.
+Detected capabilities/language strings are evidence, not runtime guarantees.
+Android's Informations menu calls NativeBridge.analyzeGame off the UI thread
+and shows identity, executable, graphics, hardware, game data, languages and
+technical evidence in a scrollable dialog. The JNI export must ship with the
+updated Kotlin app; rebuild native libraries before the APK. Play is English.
+
+Colors rerouting was audited and is already restricted to the case-insensitive
+host us.mygiz.gizmondo.com AND /applications/games/colors/open/command.do.
+Other hosts/paths and raw socket data are not redirected by this rule. The
+existing scoped-routing test passes; no networking behavior was changed.
+
+Validation: 41 launcher-library tests (including metadata serialization,
+UTF-16 resource alignment and malformed PE offsets), host JNI type check,
+actual-editor egui harness, and compilation of all Android Kotlin sources
+against API 35/AndroidX pass. Kotlin compilation uses generated resource IDs,
+not a Gradle APK build. A fake-platform harness executes the actual GPS request
+and haptic body; physical vibration/location and target builds remain untested.
+
+
+### CI ARM diagnostic test scheduling
+
+The supplied GitHub cargo-test log ends at android_runner_ramtest_processes_and_orphan_complete:
+90 seconds expire, then finish() requests a stop and produces a clean shutdown
+summary. That summary is not proof that the diagnostic completed on its own.
+ALSA's missing-card warnings are not the failing assertion.
+
+The CI test command now runs the entire workspace in release/locked mode with
+--test-threads=1. ARM process diagnostics have short guest wait deadlines and
+multiple emulated process trees; avoid running competing host tests on limited
+CI vCPUs. Do not skip diagnostics, relax guest assertions or extend the timeout.
+On timeout, run_diagnostic captures all Flash Disk text reports BEFORE calling
+finish(), so forced exit callbacks cannot overwrite the stalled-stage evidence.
+
+Local evidence: the original exact RAMTEST timeout was not reproduced. Repeated
+parallel runner suites under compilation load did reproduce a VFSTEST second-run
+fixture-directory failure. All eight Android runner tests pass sequentially in
+dev and release, using freshly generated Clang 18 ARM fixtures (RAMTEST: 132
+checks; VFSTEST: 103 checks and repeat cleanup). Local release validation omits
+CPAL/static video; the complete hosted workspace job still requires a new run.
+The regenerated fixture files also enable all 167 kernel and 255 WinCE API
+library tests to pass sequentially, including the two loader tests that were
+previously unavailable without pageprobe.dll/depleaf.dll.
+
+
+### Android continuous touch D-pad
+
+GizmondoControls uses one 140dp TouchDpad target instead of four independent
+arrow Buttons. DpadDirections maps eight equal angular sectors to the four
+existing guest directional keys: diagonals hold two contacts, never opposite
+contacts. The default centre has a 45%-radius neutral zone (31.5dp at 140dp size); coordinates outside the
+view release directions. Sliding sends only changed key edges, with no repeat
+or per-frame polling. The first pointer owns the pad until release/cancel;
+additional fingers cannot take over. FrameLayout retains split multitouch so
+action buttons work while the thumb remains on the pad.
+
+GameActivity routes pad edges through existing guest key reference counts,
+preserving simultaneous keyboard/controller input. Sector changes release
+old contacts before acquiring new ones, and request one existing haptic pulse
+when a new contact appears. Pause/teardown clear ownership and pressed sectors;
+no timers, workers or native resources are allocated by the D-pad.
+
+Validation: actual D-pad/control Kotlin sources compile against Android14 API
+classes. A host sweep checks 19600 positions, cardinal/diagonal/dead-zone and
+outside behaviour. Harnesses execute the actual touch handler and Activity
+callback with fake platform/input sinks for sliding, holds, up/cancel/pause,
+second-finger ownership and shared hardware key references. These checks do
+not constitute an APK build or a physical Android gameplay test.
+
+The validated Android layout anchors the pad 8dp above the lower edge and the
+action diamond 10dp above it. Shoulder buttons are 124dp wide by 132dp tall,
+8dp from the top (three times a standard 44dp button height). The central top
+toolbar includes five function buttons with 8dp spacing, then a 28dp gap and
+a distinct orange 64dp Exit. Centre the entire 344dp toolbar so hardware
+functions shift left; scale only that toolbar to fit narrower landscape space.
+Actual measurement/layout bodies pass host checks across four landscape sizes
+and three densities for padding, shoulder sizes, ordering and no overlaps.
+
+The D-pad neutral disc is drawn with the same deadZoneRadius property as hit
+mapping (defaulting to DEAD_ZONE_RADIUS). Its radius grew from 11.2dp to 31.5dp following device feedback about
+accidental contacts near the centre. Keep the complete square touch target,
+including areas between the drawn arms, available for directional/diagonal
+activation outside that disc. No additional debounce, delay or repeat is added.
+
+### Per-game D-pad tuning, SDL vibration and Gizmondo backlight
+
+GameSettings.dpad_deadzone is shared JSON (`small`, `medium`, `large`), defaults
+large and survives per-game settings edits on both frontends. Android touch
+neutral radii are 0.16/0.305/0.45; rendering and hit mapping use the same radius.
+Directional stick press/release thresholds are respectively 0.35/0.20,
+0.60/0.35 and 0.75/0.50. Hysteresis prevents edge chatter. Digital D-pad contacts
+remain direct; trigger thresholds remain unchanged. Dead-zone tuning cannot
+create an analogue centre for a controller whose D-pad only exposes digital
+contacts.
+
+Desktop installs an SDL vibration backend into the existing Gizmondo vibration
+service. Only the SDL owner thread touches native controller handles. A bounded
+command queue (32) and motor table (64) service SDK waveform requests; fixed
+half-scale motor strength replaces hardware amplitude tuning. Native pulses
+expire after 100ms and renew every 40ms while requested. Selection changes,
+loss of focus, game exit and worker shutdown stop output. Motor drop removes its
+waveform, and monitor drop joins its worker. Unsupported hardware returns 50;
+disconnected/unavailable backends return 21 through existing LastError handling.
+Closing a guest handle alone preserves SDK-active vibration; service-off and
+last shared service destruction release the native motor.
+
+Colors' brightness slider uses SDK OEMINC.H, HKCU ControlPanel\Backlight,
+OnLevel/DimLevel and BackLightChangeEvent (EventModify SET). Its ARM setter at
+0x135e0 writes OnLevel 1/11/21/31 and DimLevel 0/0/10/20; getter is 0x136cc.
+VK_BACKLIGHT is F3. Do not intercept that key with a host brightness cycle: the
+game owns its menu. Registry defaults are Level/OnLevel 11, DimLevel 0 (the SDK
+hardware default was 24). Runners
+synchronise OnLevel during existing frontend polling. Presentation maps RGB
+channels with level 11 reproducing the unmodified image and level 1 blending
+halfway to black. The visual ceiling is the former penultimate Colors setting,
+21 (one sixth white blend), reached at slider 31. Levels above neutral 11
+are scaled across the entire upper range: slider 21 is halfway to slider 31. This avoids the washed-out former maximum and preserves distinct steps.
+Missing/wrong-type values, 0 and out-of-range DWORDs fall back to 11 on every
+frontend sync, including after a previous dim setting. Device snapshot loading
+also repairs missing/invalid Level and OnLevel and missing DimLevel before
+Colors reads its initial slider position; valid saved levels are preserved. The bounded blends
+preserve contrast without clipping to a uniform black/white image; native
+RGB565 surfaces remain unchanged.
+A changed level increments the presentation counter even on static menus.
+Screenshots and upscalers therefore receive the same adjusted image. Shared
+registry values survive child/parent transitions. Host display brightness and
+platform-wide power management are not modified.
+
+Validation for this change: 174 kernel, 259 WinCE API and 42 library tests pass
+without default features; seven controller tests compile the actual desktop
+SDL/rumble sources and pass, including an SDL virtual controller short press and
+100 motor open/apply/drop cycles. Replay of the supplied Colors ARM setter and
+getter confirms all four slider values and EVENT_SET. The complete Android
+Kotlin sources compile against Android14 framework/AndroidX classes (generated
+resource identifiers, not an APK build); JVM checks cover 58,800 touch positions,
+stick hysteresis and per-game JSON preservation. Physical Switch Pro vibration,
+Windows release builds and an Android APK/device test remain target validation.
+Desktop cargo check also passes on Linux without default features. The local
+SDL native check disables unused X11/Wayland/DBus support; the emulator's window
+and presentation remain owned by egui, not SDL. No repository build flags or
+platform dependencies were changed for this environment-only verification.

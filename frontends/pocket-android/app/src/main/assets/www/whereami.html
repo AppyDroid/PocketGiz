@@ -1,0 +1,108 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Where Am I?</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+
+    <!-- Open-Source Leaflet Map Library CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <style>
+        @font-face { font-family: 'GizmondoNative'; src: url('fonts/GizmondoFont.ttf') format('truetype'); }
+        body {
+            margin: 0; padding: 0; width: 320px; height: 240px;
+            font-family: 'GizmondoNative', sans-serif; overflow: hidden; background: #E6E6E6;
+        }
+
+        /* Forces the map to fill the Gizmondo screen perfectly */
+        #map { width: 320px; height: 240px; z-index: 1; }
+
+        /* Gizmondo-styled overlays */
+        .title-badge {
+            position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+            background: rgba(0, 84, 255, 0.85); color: white; padding: 2px 10px;
+            border-radius: 6px; border: 2px solid #fff; z-index: 1000; font-size: 13px;
+            font-weight: bold; pointer-events: none; text-shadow: 1px 1px 0 #000;
+        }
+        .hud {
+            position: absolute; bottom: 8px; left: 8px; right: 8px;
+            background: rgba(255, 255, 255, 0.9); border: 2px solid #575656;
+            padding: 4px 6px; border-radius: 4px; z-index: 1000;
+            display: flex; justify-content: space-between; font-size: 11px;
+            font-weight: bold; pointer-events: none; color: #333;
+        }
+        .data { color: #d32f2f; }
+    </style>
+</head>
+<body>
+
+<!-- The Map Container -->
+<div id="map"></div>
+
+<!-- UI Overlays -->
+<div class="title-badge">GPS LOCATION</div>
+<div class="hud">
+    <span>LOC: <span class="data" id="coords">Waiting for fix...</span></span>
+    <span><span class="data" id="speed">0.0</span> mph</span>
+</div>
+
+<script>
+    // Use Stop / Escape key to back out to the shell
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            window.location.href = 'index.html';
+        }
+    });
+
+    // 1. Initialize Map (Default centered on London, zoom controls hidden to save space)
+    const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([51.505, -0.09], 15);
+
+    // 2. Load Free OpenStreetMap Tiles
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+    let marker = null;
+    let firstLock = false;
+
+    // Ensure Android GPS hardware is awake
+    if (window.NativeBridge && typeof window.NativeBridge.startGps === 'function') {
+        window.NativeBridge.startGps();
+    }
+
+    // Live Poll Data every second
+    setInterval(() => {
+        if (window.NativeBridge && typeof window.NativeBridge.getGpsJson === 'function') {
+            const gpsStr = window.NativeBridge.getGpsJson();
+            if (gpsStr && gpsStr !== "{}") {
+                const gps = JSON.parse(gpsStr);
+                const hasLock = (gps.lat !== 0 && gps.lon !== 0);
+
+                if (hasLock) {
+                    const latLng = [gps.lat, gps.lon];
+
+                    // Create or update the marker pin
+                    if (!marker) {
+                        marker = L.marker(latLng).addTo(map);
+                    } else {
+                        marker.setLatLng(latLng);
+                    }
+
+                    // Snap the camera to the user on the first lock.
+                    // We only do this once so they can manually drag the map around afterward!
+                    if (!firstLock) {
+                        map.setView(latLng, 16);
+                        firstLock = true;
+                    }
+
+                    // Update the text HUD
+                    document.getElementById('coords').innerText = gps.lat.toFixed(4) + ", " + gps.lon.toFixed(4);
+                    document.getElementById('speed').innerText = (gps.speed * 2.23694).toFixed(1);
+                }
+            }
+        }
+    }, 1000);
+</script>
+</body>
+</html>

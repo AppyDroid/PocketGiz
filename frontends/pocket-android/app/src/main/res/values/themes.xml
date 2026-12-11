@@ -1,13 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
     <style name="Theme.PocketHLE" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/primary</item>
-        <item name="colorPrimaryVariant">@color/primary_dark</item>
+        <item name="colorPrimary">#243047</item>
+        <item name="colorPrimaryVariant">#1c1c1c</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">@color/accent</item>
+        <item name="colorSecondary">#474747</item>
         <item name="colorOnSecondary">#FFFFFF</item>
         <item name="android:statusBarColor" tools:targetApi="21">@color/primary_dark</item>
-        <item name="android:windowBackground">?attr/colorSurface</item>
+
+        <!-- Updated Background -->
+        <item name="android:windowBackground">@color/bg_dark_grey</item>
+        <item name="android:textColorPrimary">#636363</item>
+        <item name="android:textColorSecondary">#AAAAAA</item>
+
+        <!-- This single line safely styles your popup menus without causing linking errors -->
+        <item name="colorSurface">#536382</item>
     </style>
 
     <style name="ThemeOverlay.PocketHLE.AppBar" parent="ThemeOverlay.MaterialComponents.Dark.ActionBar">

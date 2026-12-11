@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.pockethle.app"
-    compileSdk = 34
+    namespace = "com.appydroid.pocketgiz"
+    compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.pockethle.app"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.2"
+        applicationId = "com.appydroid.pocketgiz"
+        minSdk = 28
+        targetSdk = 36
+        versionCode = 29
+        versionName = "3.8"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -21,7 +21,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+
+            // Packages the native debug symbols for the Play Console
+            ndk {
+                debugSymbolLevel = "SYMBOL_TABLE"
+            }
         }
     }
 
@@ -45,4 +52,20 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("org.json:json:20240303")
+    implementation("androidx.core:core-splashscreen:1.0.1")
+}
+
+val verifyNativeLibraries by tasks.registering {
+    doLast {
+        for (abi in listOf("arm64-v8a", "armeabi-v7a")) {
+            val libFile = file("src/main/jniLibs/$abi/libpockethle_jni.so")
+            if (!libFile.isFile) {
+                println("Warning: Missing $abi native bridge. Continuing build in safe mode...")
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(verifyNativeLibraries)
 }

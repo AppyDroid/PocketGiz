@@ -27,13 +27,20 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+pub mod colors_save;
+
 use rars::ArchiveReader;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod analysis;
+pub use analysis::{analyze_game, detect_gizmondo_title_id, game_gizmondo_title_id, GameAnalysis};
+
+pub mod gizmondo_titles;
 pub mod keybindings;
 pub mod save_data;
+pub mod updates;
 
 pub use keybindings::{GuestButton, KeyBinding, KeyBindings};
 
@@ -56,6 +63,8 @@ pub enum LibraryError {
     NotFound(String),
     #[error("the cabinet does not contain any ARM PE32 executable")]
     NoExecutable,
+    #[error("game name must not be empty")]
+    InvalidName,
     #[error("invalid game id `{0}`")]
     InvalidId(String),
     #[error("file `{0}` is not an ARM PE32 executable")]
@@ -128,14 +137,132 @@ pub struct GameEntry {
     pub companions: Vec<PathBuf>,
 }
 
-/// Whether this entry is a Gizmondo card image.
+/// Prefix stored in `GameEntry::source_cab` for standalone / patched Gizmondo
+/// custom binaries (e.g. AppyDroid 5-in-1 multi-carts, renamed `SEGA.exe` /
+/// `sonic.exe` builds, and custom Gizmondo homebrew) so they stay in Gizmondo
+/// mode and install side-by-side without colliding on a single `GZGA` Entry ID.
+const CUSTOM_GIZMONDO_PREFIX: &str = "gizmondo-custom:";
+
+/// Optional zero-byte marker file inside `extracted/` that pins a standalone
+/// custom ARM binary to Gizmondo mode even if it carries no retail SDK strings.
+const CUSTOM_GIZMONDO_MARKER: &str = ".gizmondo";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GizmondoBinaryKind {
+    None,
+    AppyDroidPatched,
+    SegaMobileWizardry,
+    GizmondoSdk,
+}
+
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn contains_utf16le_icase(haystack: &[u8], ascii_needle: &[u8]) -> bool {
+    let wide_len = ascii_needle.len() * 2;
+    if wide_len == 0 || haystack.len() < wide_len {
+        return false;
+    }
+    haystack.windows(wide_len).any(|window| {
+        ascii_needle.iter().enumerate().all(|(i, &b)| {
+            window[i * 2 + 1] == 0 && window[i * 2].eq_ignore_ascii_case(&b)
+        })
+    })
+}
+
+/// Fast 128-byte DOS stub check for binaries built by the AppyDroid ROM Patcher
+/// (`Patched by AppyDroid` at offset `0x4E`). Safe to call on UI paths.
+pub(crate) fn has_appydroid_dos_tag(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 128];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    n >= 0x64 && contains_ascii_icase(&head[0x40..n], b"patched by appydroid")
+}
+
+/// Import-time inspection to recognize custom-named Gizmondo executables
+/// (AppyDroid patched multi-carts, standalone Mobile Wizardry `SEGA.exe` /
+/// `sonic.exe` containers, and Gizmondo SDK binaries) without requiring a
+/// `GZxx######` wrapper directory.
+fn detect_gizmondo_binary(path: &Path) -> GizmondoBinaryKind {
+    if has_appydroid_dos_tag(path) {
+        return GizmondoBinaryKind::AppyDroidPatched;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return GizmondoBinaryKind::None;
+    };
+    let mut buf = Vec::new();
+    if file.take(8 * 1024 * 1024).read_to_end(&mut buf).is_err() || buf.len() < 0x80 {
+        return GizmondoBinaryKind::None;
+    }
+    if contains_ascii_icase(&buf, b"sega mega drive") || contains_ascii_icase(&buf, b"sega genesis")
+    {
+        return GizmondoBinaryKind::SegaMobileWizardry;
+    }
+    for needle in [
+        &b"\\flash disk\\mygames"[..],
+        &b"mobile wizardry"[..],
+        &b"gtshell"[..],
+        &b"gizmondo"[..],
+    ] {
+        if contains_ascii_icase(&buf, needle) || contains_utf16le_icase(&buf, needle) {
+            return GizmondoBinaryKind::GizmondoSdk;
+        }
+    }
+    GizmondoBinaryKind::None
+}
+
+fn is_custom_gizmondo_entry(entry: &GameEntry, library_root: &Path) -> bool {
+    entry.source_cab.starts_with(CUSTOM_GIZMONDO_PREFIX)
+        || entry
+            .extracted_dir(library_root)
+            .join(CUSTOM_GIZMONDO_MARKER)
+            .is_file()
+        || has_appydroid_dos_tag(&entry.executable_path(library_root))
+}
+
+fn file_fingerprint(path: &Path) -> Option<(u64, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut crc = 0xffff_ffffu32;
+    let mut total = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        for &byte in &buf[..n] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+    }
+    Some((total, !crc))
+}
+
+/// Whether this entry is a Gizmondo card image or custom Gizmondo binary.
 ///
 /// ZIP repacks do not have a CAB install manifest, so the launcher detects
-/// the card by the `GZxx######` marker file that titles read for the card
-/// serial. The legacy Alien Hominid repack is retained as a narrow fallback.
+/// retail cards by an exact `GZxx######` directory or marker, and custom
+/// standalone / patched binaries by the `gizmondo-custom:` tag, `.gizmondo`
+/// marker, or AppyDroid DOS stub signature.
 pub fn is_gizmondo_game(entry: &GameEntry, library_root: &Path) -> bool {
     let extracted = entry.extracted_dir(library_root);
-    has_gizmondo_marker(&extracted)
+    entry.source_cab.starts_with("demo-card:")
+        || entry.source_cab.starts_with("gzga-collection:")
+        || is_custom_gizmondo_entry(entry, library_root)
+        || is_gizmondo_title_id(&entry.id)
+        || has_gizmondo_marker(&extracted)
         || (entry
             .source_cab
             .to_ascii_lowercase()
@@ -147,23 +274,46 @@ pub fn is_gizmondo_game(entry: &GameEntry, library_root: &Path) -> bool {
 }
 
 fn has_gizmondo_marker(root: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+    fn scan(dir: &Path, depth: usize) -> bool {
+        // Some Gizmondo CAB/ZIP repacks add one or more wrapper directories
+        // below `extracted`. Keep the marker test strict, but search a few
+        // levels down so layouts such as
+        // extracted\Battlestations_12092005\GZGA200038\GZGA200038
+        // are recognised as Gizmondo titles.
+        if depth > 4 {
+            return false;
+        }
+
+        let Ok(entries) = fs::read_dir(dir) else {
             return false;
         };
-        if file_type.is_dir() {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            return is_gizmondo_title_id(name) && path.join(name).is_file();
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() && !file_type.is_file() {
+                continue;
+            }
+
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+
+            if is_gizmondo_title_id(name) {
+                return true;
+            }
+
+            if file_type.is_dir() && scan(&path, depth + 1) {
+                return true;
+            }
         }
+
         false
-    })
+    }
+
+    scan(root, 0)
 }
 
 fn is_gizmondo_title_id(name: &str) -> bool {
@@ -192,8 +342,176 @@ impl GameEntry {
         library_root.join(self.relative_dir()).join("extracted")
     }
 
+    /// Serial aliases serve flattened games, but must not hide a real card
+    /// directory (Supernaturals keeps its marker in GZGA200099/GZGA200099).
+    pub fn install_mount_dir(&self, library_root: &Path, prefix: &str) -> PathBuf {
+        let extracted = self.extracted_dir(library_root);
+        let parts: Vec<_> = prefix
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() == 2
+            && (parts[0].eq_ignore_ascii_case("SD Card")
+                || parts[0].eq_ignore_ascii_case("Storage Card"))
+            && is_gizmondo_title_id(parts[1])
+        {
+            if let Ok(entries) = fs::read_dir(&extracted) {
+                if let Some(directory) = entries.flatten().find(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_dir())
+                        && entry
+                            .file_name()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(parts[1])
+                }) {
+                    return directory.path();
+                }
+            }
+        }
+        extracted
+    }
+
+    /// Include the original SDK card paths as well as catalogue variant IDs.
+    /// Colors E3 is filed under GZGA800015 but still opens GZGA200015 paths.
+    pub fn install_mounts(&self, library_root: &Path) -> Vec<(String, PathBuf)> {
+        let mut mounts: Vec<_> = self
+            .install_dirs
+            .iter()
+            .map(|prefix| (prefix.clone(), self.install_mount_dir(library_root, prefix)))
+            .collect();
+        let extracted = self.extracted_dir(library_root);
+        let executable = self.executable_path(library_root);
+        let mut roots = vec![extracted.clone()];
+        if let Some(parent) = executable.parent().filter(|parent| *parent != extracted) {
+            roots.push(parent.to_path_buf());
+        }
+        for root in roots {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+                    if !is_gizmondo_title_id(&name) {
+                        continue;
+                    }
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    if !kind.is_file() && !kind.is_dir() {
+                        continue;
+                    }
+                    let target = if kind.is_dir() {
+                        entry.path()
+                    } else {
+                        root.clone()
+                    };
+                    for card in ["SD Card", "Storage Card"] {
+                        let prefix = format!("\\{card}\\{name}\\");
+                        if let Some((_, directory)) = mounts
+                            .iter_mut()
+                            .find(|(existing, _)| existing.eq_ignore_ascii_case(&prefix))
+                        {
+                            // A declared flattened-root fallback must not hide
+                            // an actual marker beside a nested executable.
+                            if *directory == extracted && target != extracted {
+                                *directory = target.clone();
+                            }
+                        } else {
+                            mounts.push((prefix, target.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        // A repack can rename the marker directory to the ALT ID while its
+        // executable still hardcodes the original card path. Hit & Myth's
+        // GZGA900049/GZGA200049 marker is one such layout: marker discovery at
+        // the extraction root alone cannot supply GZGA200049/data.
+        let mut ids = vec![self.id.as_str()];
+        for prefix in &self.install_dirs {
+            let parts: Vec<_> = prefix
+                .split(['\\', '/'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.len() == 2
+                && (parts[0].eq_ignore_ascii_case("SD Card")
+                    || parts[0].eq_ignore_ascii_case("Storage Card"))
+            {
+                ids.push(parts[1]);
+            }
+        }
+        for id in ids {
+            let Some(original) = gizmondo_titles::original_card_id(id) else {
+                continue;
+            };
+            for card in ["SD Card", "Storage Card"] {
+                let prefix = format!("\\{card}\\{original}\\");
+                if !mounts
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(&prefix))
+                {
+                    let target = self.install_mount_dir(library_root, &prefix);
+                    mounts.push((prefix, target));
+                }
+            }
+        }
+        mounts
+    }
+
+    /// A wrapped MultiBoot ZIP keeps its launcher and GZGA directories inside
+    /// one wrapper. Mount that directory as the card, not the extraction root:
+    /// rooted multiboot.hog reads must not rely on cross-directory fallback.
+    pub fn gizmondo_card_root(&self, library_root: &Path) -> PathBuf {
+        let extracted = self.extracted_dir(library_root);
+        if self.source_cab.starts_with("demo-card:") {
+            return extracted;
+        }
+        let executable = self.executable_path(library_root);
+        let Some(parent) = executable.parent() else {
+            return extracted;
+        };
+        if parent.starts_with(&extracted)
+            && executable
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("autorun.exe"))
+            && fs::read_dir(parent).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("multiboot.hog")
+                        && entry.file_type().is_ok_and(|kind| kind.is_file())
+                })
+            })
+        {
+            parent.to_path_buf()
+        } else {
+            extracted
+        }
+    }
+
     pub fn save_dir(&self, library_root: &Path) -> PathBuf {
         save_data::save_dir_for(library_root, &self.id)
+    }
+
+    /// Alternative builds retain the original SDK's Flash Disk paths, but
+    /// must not load another version's config/save format (Colors E3 crashes
+    /// parsing the standard build's config.cfg before its main menu).
+    pub fn gizmondo_flash_dir(&self, library_root: &Path) -> PathBuf {
+        let alternative = is_custom_gizmondo_entry(self, library_root)
+            || gizmondo_titles::is_alternative(&self.id)
+            || self.install_dirs.iter().any(|prefix| {
+                let parts: Vec<_> = prefix
+                    .split(['\\', '/'])
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                parts.len() == 2
+                    && (parts[0].eq_ignore_ascii_case("SD Card")
+                        || parts[0].eq_ignore_ascii_case("Storage Card"))
+                    && gizmondo_titles::is_alternative(parts[1])
+            });
+        if alternative {
+            self.save_dir(library_root).join("flash")
+        } else {
+            library_root.join("flash")
+        }
     }
 
     /// Absolute path to the main executable.
@@ -251,10 +569,16 @@ impl GameEntry {
 /// Runtime settings stored per game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameSettings {
+    /// Experimental OpenGL host rasterization; None inherits the global choice.
+    #[serde(default)]
+    pub gpu_renderer: Option<bool>,
+    /// None inherits the global GPU-only anisotropic filter (0, 2, 4, 8).
+    #[serde(default)]
+    pub anisotropic_filtering: Option<u8>,
     /// Which CPU backend the user prefers for this game.
     #[serde(default)]
     pub cpu_backend: CpuBackendPref,
-    /// Maximum number of host-resumed slices per run.
+    /// Maximum number of host-resumed slices per run; zero means unlimited.
     #[serde(default = "default_max_slices")]
     pub max_slices: u64,
     /// Instructions per slice budget passed to the CPU.
@@ -283,17 +607,62 @@ pub struct GameSettings {
     /// the presented frame a quarter turn is what actually works.
     #[serde(default)]
     pub rotation: RotationPref,
+    /// Touch D-pad and directional analog-stick sensitivity, per game.
+    #[serde(default)]
+    pub dpad_deadzone: DpadDeadzone,
+}
+
+/// Digital D-pad contacts stay direct; these thresholds apply to analog sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DpadDeadzone {
+    Small,
+    Medium,
+    #[default]
+    Large,
+}
+impl DpadDeadzone {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small (sensitive)",
+            Self::Medium => "Medium",
+            Self::Large => "Large (precise)",
+        }
+    }
+    pub fn touch_radius(self) -> f32 {
+        match self {
+            Self::Small => 0.16,
+            Self::Medium => 0.305,
+            Self::Large => 0.45,
+        }
+    }
+    pub fn stick_threshold(self, held: bool) -> f32 {
+        let (press, release) = match self {
+            Self::Small => (0.35, 0.20),
+            Self::Medium => (0.60, 0.35),
+            Self::Large => (0.75, 0.50),
+        };
+        if held {
+            release
+        } else {
+            press
+        }
+    }
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
         Self {
+            gpu_renderer: None,
+            anisotropic_filtering: None,
             cpu_backend: CpuBackendPref::default(),
             max_slices: default_max_slices(),
             instructions_per_slice: default_instructions_per_slice(),
             halt_on_unimplemented: false,
             screen: ScreenPref::default(),
             rotation: RotationPref::default(),
+            dpad_deadzone: DpadDeadzone::default(),
         }
     }
 }
@@ -407,16 +776,11 @@ impl ScreenPref {
 }
 
 fn default_max_slices() -> u64 {
-    // Real PPC2003 games typically need a few hundred thousand
-    // slices to finish their CRT init / soft-float lookup tables /
-    // bitmap loading before the first WM_PAINT is delivered, and
-    // millions more to clear the splash and reach gameplay.
-    // 1024 was effectively a smoke test, not a game launcher: a
-    // freshly imported game timed out long before the title
-    // screen and looked frozen in the GUI. 50 million is enough
-    // to land on the JumpyBall main menu in roughly ten seconds
-    // on a modern x86 machine.
-    50_000_000
+    // Interactive play ends on Stop or guest exit, not an accumulated
+    // dispatch count. Jump polls its frame clock in a busy loop and can
+    // consume the old 50-million budget in under a minute of normal play.
+    // Explicit saved limits remain available for bounded diagnostic runs.
+    0
 }
 
 fn default_instructions_per_slice() -> u64 {
@@ -445,10 +809,20 @@ impl CpuBackendPref {
     }
 }
 
+fn default_gpu_renderer() -> bool {
+    true
+}
+
 /// Persistent global configuration. Lives at
 /// `<library_root>/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
+    /// Host GPU rendering is enabled by default; games may override it.
+    #[serde(default = "default_gpu_renderer")]
+    pub gpu_renderer: bool,
+    /// GPU-only texture anisotropy. Zero disables it.
+    #[serde(default)]
+    pub anisotropic_filtering: u8,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Default CPU backend used when importing a new game.
@@ -457,6 +831,48 @@ pub struct LauncherConfig {
     /// Default verbosity level (0..=3).
     #[serde(default)]
     pub verbosity: u8,
+    /// Append missing API reports beside the main launcher log.
+    #[serde(default = "default_log_unimplemented_apis")]
+    pub log_unimplemented_apis: bool,
+    #[serde(default)]
+    pub bluetooth_enabled: bool,
+    /// Allow CAM1 to acquire the host camera, only after the guest starts it.
+    #[serde(default)]
+    pub camera_enabled: bool,
+    /// Allow GPS1 to subscribe to the host location service.
+    #[serde(default)]
+    pub gps_enabled: bool,
+    /// Explicit simulated GPS on Windows and Android, independent of host permission.
+    #[serde(default)]
+    pub gps_fixed_enabled: bool,
+    /// Pick a simulated fix within 800 m of the Eiffel Tower at launch or explicit refresh.
+    #[serde(default)]
+    pub gps_fixed_random: bool,
+    #[serde(default)]
+    pub gps_fixed_latitude: f64,
+    #[serde(default)]
+    pub gps_fixed_longitude: f64,
+    /// Bridge Gizmondo GPRS shell requests to the configured host transport.
+    #[serde(default = "default_gprs_enabled")]
+    pub gprs_enabled: bool,
+    /// Replacement origin for Colors Turf War; missing/blank values use the public server.
+    #[serde(
+        default = "default_colors_server_url",
+        deserialize_with = "deserialize_colors_server_url"
+    )]
+    pub colors_server_url: String,
+    /// Optional explicit device ID for separate multiplayer test installations.
+    #[serde(default)]
+    pub colors_terminal_id: String,
+    /// Global Colors text language; unavailable translations fall back to English.
+    #[serde(default = "default_colors_language")]
+    pub colors_language: String,
+    /// Desktop smoothing filter, remembered across sessions.
+    #[serde(default = "default_upscale_filter")]
+    pub upscale_filter: String,
+    /// Android presentation scale: 0 = fit, 1..4 = native multiple (clamped to fit).
+    #[serde(default)]
+    pub android_display_scale: u32,
     /// Last folder the user picked a `.cab` from. Used to remember
     /// the file dialog start directory.
     #[serde(default)]
@@ -480,6 +896,12 @@ pub struct LauncherConfig {
     /// the D-pad to match their keyboard once, not once per title.
     #[serde(default)]
     pub keybindings: KeyBindings,
+    /// Physical controller inputs, independent of keyboard bindings.
+    #[serde(default = "keybindings::default_gamepad_bindings")]
+    pub gamepad_bindings: std::collections::BTreeMap<String, GuestButton>,
+    /// Desktop host action, independent of guest Piano 5 / VK_F11.
+    #[serde(default = "keybindings::default_gamepad_fullscreen")]
+    pub gamepad_fullscreen: Option<String>,
     /// Show the `Backend: … / Running…` status line under the game.
     ///
     /// It is a debug read-out, and on a phone in landscape it eats a
@@ -495,6 +917,120 @@ pub struct LauncherConfig {
     /// can fade it.
     #[serde(default = "default_controls_opacity")]
     pub controls_opacity: f32,
+}
+
+fn default_log_unimplemented_apis() -> bool {
+    true
+}
+fn default_colors_language() -> String {
+    "english".into()
+}
+
+/// Colors is selected by card identity, never by a user-editable display name.
+pub fn is_colors_game(game: &GameEntry, root: &Path) -> bool {
+    game_gizmondo_title_id(game, root).is_some_and(|id| {
+        id.eq_ignore_ascii_case("GZGA200015") || id.eq_ignore_ascii_case("GZGA270015")
+    })
+}
+
+/// Languages physically available beside this Colors installation's strings.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ColorsLanguage {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+pub fn colors_languages(game: &GameEntry, root: &Path) -> Vec<ColorsLanguage> {
+    if !is_colors_game(game, root) {
+        return Vec::new();
+    }
+    let exe = game.executable_path(root);
+    let Some(directory) = exe.parent() else {
+        return Vec::new();
+    };
+    let card_root = game.gizmondo_card_root(root);
+    let mut directories = vec![directory.to_path_buf()];
+    // Walk up only inside this card, never into another installed variant.
+    {
+        let card = card_root;
+        let mut parent = directory;
+        while parent != card && parent.starts_with(&card) {
+            let Some(next) = parent.parent() else {
+                break;
+            };
+            directories.push(next.to_path_buf());
+            parent = next;
+        }
+    }
+    for directory in directories {
+        let names: Vec<_> = fs::read_dir(directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let mut languages = Vec::new();
+        for (id, label, extensions) in [
+            ("english", "English", &["eng"][..]),
+            ("french", "French", &["fre", "fra"][..]),
+            ("german", "German", &["ger", "deu"][..]),
+            ("italian", "Italian", &["ita"][..]),
+            ("spanish", "Spanish", &["spa", "esp"][..]),
+        ] {
+            if extensions.iter().any(|extension| {
+                names
+                    .iter()
+                    .filter(|name| **name == format!("bstrings.{extension}"))
+                    .count()
+                    == 1
+            }) {
+                languages.push(ColorsLanguage { id, label });
+            }
+        }
+        if !languages.is_empty() {
+            return languages;
+        }
+    }
+    Vec::new()
+}
+
+/// One-language cards start directly; unavailable preferences fall back to English.
+pub fn colors_launch_language(game: &GameEntry, root: &Path, preferred: &str) -> &'static str {
+    let languages = colors_languages(game, root);
+    if languages.len() == 1 {
+        return languages[0].id;
+    }
+    languages
+        .iter()
+        .find(|language| language.id == preferred)
+        .or_else(|| languages.iter().find(|language| language.id == "english"))
+        .or_else(|| languages.first())
+        .map_or("english", |language| language.id)
+}
+
+fn default_colors_server_url() -> String {
+    "https://vps-50cdd0fc.vps.ovh.ca".to_owned()
+}
+
+fn deserialize_colors_server_url<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(if value.trim().is_empty() {
+        default_colors_server_url()
+    } else {
+        value
+    })
+}
+
+fn default_gprs_enabled() -> bool {
+    true
+}
+fn default_upscale_filter() -> String {
+    "reconstruction".into()
 }
 
 fn default_show_fps() -> bool {
@@ -517,18 +1053,44 @@ fn default_fullscreen_mode() -> String {
     "with_controls".to_string()
 }
 
+impl LauncherConfig {
+    pub fn gamepad_toggles_fullscreen(&self, control: &str) -> bool {
+        // Preserve an existing custom guest binding when upgrading old configs.
+        self.gamepad_fullscreen.as_deref() == Some(control)
+            && !self.gamepad_bindings.contains_key(control)
+    }
+}
+
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
+            gpu_renderer: true,
+            anisotropic_filtering: 0,
             schema_version: 1,
             default_cpu_backend: CpuBackendPref::default(),
             verbosity: 1,
+            log_unimplemented_apis: default_log_unimplemented_apis(),
+            bluetooth_enabled: true,
+            camera_enabled: true,
+            gps_enabled: true,
+            gps_fixed_enabled: false,
+            gps_fixed_random: false,
+            gps_fixed_latitude: 0.,
+            gps_fixed_longitude: 0.,
+            gprs_enabled: default_gprs_enabled(),
+            colors_server_url: default_colors_server_url(),
+            colors_terminal_id: String::new(),
+            colors_language: default_colors_language(),
+            upscale_filter: default_upscale_filter(),
+            android_display_scale: 0,
             last_import_dir: None,
             show_fps: default_show_fps(),
             fullscreen: false,
             fullscreen_mode: default_fullscreen_mode(),
             orientation: default_orientation(),
             keybindings: KeyBindings::default(),
+            gamepad_bindings: keybindings::default_gamepad_bindings(),
+            gamepad_fullscreen: keybindings::default_gamepad_fullscreen(),
             show_backend_log: default_show_backend_log(),
             controls_opacity: default_controls_opacity(),
         }
@@ -546,6 +1108,26 @@ pub struct Library {
     config: LauncherConfig,
 }
 
+/// An import extracted off the UI thread, without changing installed games.
+/// Dropping it cancels the operation and deletes its private staging directory.
+#[derive(Debug)]
+pub struct PreparedImport {
+    staging: tempfile::TempDir,
+    target_root: PathBuf,
+    entries: Vec<GameEntry>,
+    updates: Vec<GameEntry>,
+}
+
+impl PreparedImport {
+    pub fn entries(&self) -> &[GameEntry] {
+        &self.entries
+    }
+
+    pub fn updates(&self) -> &[GameEntry] {
+        &self.updates
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct LibraryFile {
     #[serde(default = "default_schema_version")]
@@ -553,6 +1135,13 @@ struct LibraryFile {
     #[serde(default)]
     games: Vec<GameEntry>,
 }
+
+/// Deck settings are isolated while the imported catalogue remains shared.
+pub const CONFIG_FILE_NAME: &str = if cfg!(feature = "steam-deck") {
+    "config-steamdeck.json"
+} else {
+    "config.json"
+};
 
 /// Resolve the default library root, in the order the desktop
 /// launcher has always used:
@@ -580,6 +1169,100 @@ pub fn default_library_root() -> PathBuf {
 }
 
 impl Library {
+    /// Prepare any supported source once. The ordinary importers run in an
+    /// isolated library, so their ZIP classification and executable selection
+    /// are exactly the same as a normal import, including collections.
+    pub fn prepare_import(&self, path: impl AsRef<Path>) -> Result<PreparedImport, LibraryError> {
+        use std::io::Read;
+        let path = path.as_ref();
+        let staging = tempfile::Builder::new()
+            .prefix(".pending-import-")
+            .tempdir_in(self.root.join("games"))?;
+        let mut provisional = Library::open(staging.path())?;
+        provisional.config = self.config.clone();
+        let mut signature = [0; 4];
+        let count = fs::File::open(path)?.read(&mut signature)?;
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let _imported = if count == 4 && signature[..2] == *b"PK" || ext == "zip" {
+            provisional.import_zip_entries(path)?
+        } else {
+            let entry = if signature == *b"MSCF" || ext == "cab" {
+                provisional.import_cab(path)?
+            } else if signature == *b"Rar!" || ext == "rar" {
+                provisional.import_rar(path)?
+            } else {
+                provisional.import_exe(path)?
+            };
+            vec![entry.clone()]
+        };
+        // Nested installers/RAR wrappers may import more than the first entry
+        // returned by their compatibility API. Publish every prepared game.
+        let entries = provisional.games().to_vec();
+        let mut updates = Vec::new();
+        for entry in &entries {
+            let source = entry
+                .source_cab
+                .strip_prefix("gzga-collection:")
+                .or_else(|| entry.source_cab.strip_prefix(CUSTOM_GIZMONDO_PREFIX))
+                .unwrap_or(&entry.source_cab);
+            if let Some(previous) = self.previous_import(&entry.id, source)? {
+                updates.push(previous);
+            }
+        }
+        Ok(PreparedImport {
+            staging,
+            target_root: self.root.clone(),
+            entries,
+            updates,
+        })
+    }
+
+    /// Publish only after the frontend's update confirmation. Re-read current
+    /// preferences and saves; do not overwrite changes made during the dialog.
+    pub fn apply_prepared_import(
+        &mut self,
+        pending: PreparedImport,
+        allow_updates: bool,
+    ) -> Result<Vec<GameEntry>, LibraryError> {
+        if pending.target_root != self.root {
+            return Err(LibraryError::InvalidId(
+                "import belongs to another library".into(),
+            ));
+        }
+        let mut prepared = Vec::new();
+        for mut entry in pending.entries {
+            let source = entry
+                .source_cab
+                .strip_prefix("gzga-collection:")
+                .or_else(|| entry.source_cab.strip_prefix(CUSTOM_GIZMONDO_PREFIX))
+                .unwrap_or(&entry.source_cab);
+            let previous = self.previous_import(&entry.id, source)?;
+            if let Some(previous) = &previous {
+                if !allow_updates || !pending.updates.iter().any(|game| game.id == previous.id) {
+                    return Err(LibraryError::InvalidId(format!(
+                        "update confirmation required for {}",
+                        previous.display_name
+                    )));
+                }
+            }
+            let directory = pending.staging.path().join("games").join(&entry.id);
+            if previous.is_some() {
+                let incoming_saves = directory.join(save_data::SAVE_DIR_NAME);
+                if incoming_saves.exists() {
+                    fs::remove_dir_all(incoming_saves)?;
+                }
+            }
+            self.preserve_import_preferences(&mut entry, previous.as_ref(), &directory)?;
+            write_json(&directory.join("game.json"), &entry)?;
+            prepared.push((entry, directory, previous));
+        }
+        self.publish_staged_imports(pending.staging, prepared, None)
+    }
+
     /// Open the library rooted at `root`, creating the directory and
     /// default `library.json` / `config.json` if they don't exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, LibraryError> {
@@ -588,7 +1271,8 @@ impl Library {
         fs::create_dir_all(root.join("games"))?;
 
         let library = read_or_default::<LibraryFile>(&root.join("library.json"))?;
-        let config = read_or_default::<LauncherConfig>(&root.join("config.json"))?;
+        let mut config = read_or_default::<LauncherConfig>(&root.join(CONFIG_FILE_NAME))?;
+        keybindings::migrate_steam_deck_gamepad_bindings(&mut config.gamepad_bindings);
         let mut this = Self {
             root,
             library,
@@ -622,6 +1306,30 @@ impl Library {
         let mut library_changed = false;
         for game in self.library.games.iter_mut() {
             let mut migrated = false;
+            // Upgrade ID placeholders and corrected catalogue names.
+            // Custom/patched binaries and user-edited names are preserved.
+            if !is_custom_gizmondo_entry(game, &self.root) {
+            if let Some(id) = game_gizmondo_title_id(game, &self.root) {
+                let corrected_date = match id.as_str() {
+                    "GZAP200001" => game
+                        .display_name
+                        .eq_ignore_ascii_case("Copilot Navigation 2005"),
+                    "GZGA900069" => game
+                        .display_name
+                        .eq_ignore_ascii_case("Catapult (may 2005)"),
+                    "GZGA800056" => ["Agaju (oct 2005)", "Agaju (october 2005)"]
+                        .iter()
+                        .any(|old| game.display_name.eq_ignore_ascii_case(old)),
+                    _ => false,
+                };
+                if game.display_name.eq_ignore_ascii_case(&id) || corrected_date {
+                    if let Some(title) = gizmondo_titles::lookup(&id) {
+                        game.display_name = title.to_owned();
+                        migrated = true;
+                    }
+                }
+            }
+            }
             if game.settings.cpu_backend == CpuBackendPref::Stub {
                 game.settings.cpu_backend = CpuBackendPref::Unicorn;
                 migrated = true;
@@ -663,12 +1371,15 @@ impl Library {
             config_changed = true;
         }
         if library_changed {
+            self.library
+                .games
+                .sort_by(|a, b| a.display_name.cmp(&b.display_name));
             if let Err(e) = write_json(&self.root.join("library.json"), &self.library) {
                 log::warn!("could not save migrated library.json: {e}");
             }
         }
         if config_changed {
-            if let Err(e) = write_json(&self.root.join("config.json"), &self.config) {
+            if let Err(e) = write_json(&self.root.join(CONFIG_FILE_NAME), &self.config) {
                 log::warn!("could not save migrated config.json: {e}");
             }
         }
@@ -697,7 +1408,7 @@ impl Library {
     /// Persist the current `library.json` and `config.json` to disk.
     pub fn save(&self) -> Result<(), LibraryError> {
         write_json(&self.root.join("library.json"), &self.library)?;
-        write_json(&self.root.join("config.json"), &self.config)?;
+        write_json(&self.root.join(CONFIG_FILE_NAME), &self.config)?;
         Ok(())
     }
 
@@ -871,7 +1582,6 @@ impl Library {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| pretty_id(&id));
         let provider = header.as_ref().and_then(|h| h.provider.clone());
-        let rotation = default_rotation_for_game(&display_name, &executable);
 
         let registry = {
             let from_setup = setup_registry(&files);
@@ -910,9 +1620,7 @@ impl Library {
                     &exe_abs,
                     &files,
                     header.as_ref().and_then(|h| h.app_name.as_deref()),
-                    header.as_ref().and_then(|h| h.provider.as_deref()),
                 ),
-                rotation,
                 ..GameSettings::default()
             },
             icon: extract_icon_png(&game_dir, &exe_abs),
@@ -952,8 +1660,8 @@ impl Library {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown.exe".to_string());
-        let id = sanitize_id(exe_path.file_stem().map(|s| s.to_string_lossy()).as_deref());
-        if id.is_empty() {
+        let base_id = sanitize_id(exe_path.file_stem().map(|s| s.to_string_lossy()).as_deref());
+        if base_id.is_empty() {
             return Err(LibraryError::InvalidId(source_name));
         }
         let Some(pe) = sniff_pe(exe_path).ok().flatten() else {
@@ -966,6 +1674,14 @@ impl Library {
             return Err(LibraryError::IsLibrary(source_name));
         }
 
+        let giz_kind = detect_gizmondo_binary(exe_path);
+        let is_custom_giz = giz_kind != GizmondoBinaryKind::None;
+        let id = if is_custom_giz {
+            self.allocate_custom_id(&base_id, exe_path)
+        } else {
+            base_id
+        };
+
         let game_dir = self.root.join("games").join(&id);
         if game_dir.exists() {
             fs::remove_dir_all(&game_dir)?;
@@ -974,29 +1690,47 @@ impl Library {
         fs::create_dir_all(&extracted_dir)?;
         let dest_exe = extracted_dir.join(&source_name);
         fs::copy(exe_path, &dest_exe)?;
+        if is_custom_giz {
+            let _ = fs::write(extracted_dir.join(CUSTOM_GIZMONDO_MARKER), b"");
+        }
         let companions = copy_sibling_libraries(exe_path, &extracted_dir, &game_dir);
 
         let executable = dest_exe
             .strip_prefix(&game_dir)
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|_| dest_exe.clone());
-        let display_name = pretty_id(&id);
-        let rotation = default_rotation_for_game(&display_name, &executable);
+
+        let install_dirs = match giz_kind {
+            GizmondoBinaryKind::AppyDroidPatched | GizmondoBinaryKind::SegaMobileWizardry => vec![
+                "\\SD Card\\GZGA200011\\".to_string(),
+                "\\Storage Card\\GZGA200011\\".to_string(),
+            ],
+            _ => Vec::new(),
+        };
 
         let entry = GameEntry {
             id: id.clone(),
-            display_name,
-            provider: None,
+            display_name: pretty_id(&id),
+            provider: (giz_kind == GizmondoBinaryKind::AppyDroidPatched)
+                .then(|| "AppyDroid Multi-Cart".to_string()),
             executable,
-            source_cab: source_name,
+            source_cab: if is_custom_giz {
+                format!("{CUSTOM_GIZMONDO_PREFIX}{source_name}")
+            } else {
+                source_name
+            },
             install_dir: None,
-            install_dirs: Vec::new(),
+            install_dirs,
             save_prefix: None,
             registry: Vec::new(),
             imported_at: now_unix_seconds(),
             settings: GameSettings {
                 cpu_backend: self.config.default_cpu_backend,
-                rotation,
+                screen: if is_custom_giz {
+                    ScreenPref::Landscape
+                } else {
+                    ScreenPref::default()
+                },
                 ..GameSettings::default()
             },
             icon: extract_icon_png(&game_dir, &dest_exe),
@@ -1004,6 +1738,35 @@ impl Library {
         };
 
         self.commit_entry(&id, entry)
+    }
+
+    /// Pick a unique library ID for custom/patched binaries so multiple builds
+    /// (even with the same default filename) install side-by-side instead of
+    /// colliding on a single `GZGA` Entry ID. Re-importing the exact same file
+    /// (identical size + CRC32) updates the existing slot cleanly in place.
+    fn allocate_custom_id(&self, base_id: &str, incoming_exe: &Path) -> String {
+        let incoming_fp = file_fingerprint(incoming_exe);
+        let matches_existing = |candidate: &str| -> bool {
+            let Some(existing) = self.get(candidate) else {
+                return false;
+            };
+            incoming_fp.is_some()
+                && file_fingerprint(&existing.executable_path(&self.root)) == incoming_fp
+        };
+        let is_free = |candidate: &str| -> bool {
+            self.get(candidate).is_none() && !self.root.join("games").join(candidate).exists()
+        };
+
+        if is_free(base_id) || matches_existing(base_id) {
+            return base_id.to_string();
+        }
+        for n in 2..=9999u32 {
+            let candidate = format!("{base_id}_{n}");
+            if is_free(&candidate) || matches_existing(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{base_id}_{}", now_unix_seconds())
     }
 
     fn import_nsis_installer(&mut self, installer_path: &Path) -> Result<&GameEntry, LibraryError> {
@@ -1087,9 +1850,30 @@ impl Library {
     /// to contain a nested `.cab`, we transparently recurse via
     /// [`Library::import_cab`] on the extracted CAB so the user gets
     /// the proper `app_name` / `provider` from the cabinet header
-    /// rather than a stem-derived placeholder. Otherwise the largest
-    /// ARM PE32 inside the archive is picked as the entry point.
+    /// rather than a stem-derived placeholder. A demo card with sibling
+    /// `autorun.exe` and `multiboot.hog` keeps its launcher and full tree;
+    /// otherwise the largest guest executable is picked as the entry point.
+    /// Compatibility entry point: a GZGA collection imports every game and
+    /// returns its first entry. Frontends use import_zip_entries for the count.
     pub fn import_zip(&mut self, zip_path: impl AsRef<Path>) -> Result<&GameEntry, LibraryError> {
+        let entries = self.import_zip_entries(zip_path)?;
+        let id = &entries.first().ok_or(LibraryError::NoExecutable)?.id;
+        self.get(id).ok_or(LibraryError::NoExecutable)
+    }
+
+    /// Root launcher/HOG pairs are demo cards; otherwise import all GZGA games.
+    /// Real demo cards retain the existing keep-launcher/split choice.
+    pub fn import_zip_entries(
+        &mut self,
+        zip_path: impl AsRef<Path>,
+    ) -> Result<Vec<GameEntry>, LibraryError> {
+        self.import_zip_single(zip_path)
+    }
+
+    fn import_zip_single(
+        &mut self,
+        zip_path: impl AsRef<Path>,
+    ) -> Result<Vec<GameEntry>, LibraryError> {
         let zip_path = zip_path.as_ref();
         let source_name = zip_path
             .file_name()
@@ -1100,10 +1884,12 @@ impl Library {
             return Err(LibraryError::InvalidId(source_name));
         }
 
-        let game_dir = self.root.join("games").join(&id);
-        if game_dir.exists() {
-            fs::remove_dir_all(&game_dir)?;
-        }
+        // Classify before publishing any library entry. Own game trees move
+        // into their final extracted directory; no archive-named placeholder.
+        let staging = tempfile::Builder::new()
+            .prefix(".gzga-import-")
+            .tempdir_in(self.root.join("games"))?;
+        let game_dir = staging.path().join("single");
         let extracted_dir = game_dir.join("extracted");
         fs::create_dir_all(&extracted_dir)?;
 
@@ -1134,6 +1920,33 @@ impl Library {
         if written.is_empty() {
             return Err(LibraryError::NoExecutable);
         }
+        // Strip only sole enclosing folders; retain a GZGA boundary so its
+        // identity and the demo-card/GZGA priority are not lost.
+        let mut content_root = extracted_dir.clone();
+        loop {
+            let children: Vec<_> = fs::read_dir(&content_root)?.collect::<Result<_, _>>()?;
+            if children.len() != 1 || !children[0].file_type()?.is_dir() {
+                break;
+            }
+            let child = children[0].path();
+            let name = children[0].file_name().to_string_lossy().to_string();
+            if is_gizmondo_title_id(&name) {
+                break;
+            }
+            content_root = child;
+        }
+        if content_root != extracted_dir {
+            let unwrapped = staging.path().join("unwrapped");
+            fs::rename(&content_root, &unwrapped)?;
+            fs::remove_dir_all(&extracted_dir)?;
+            fs::rename(unwrapped, &extracted_dir)?;
+            written = written
+                .into_iter()
+                .map(|path| extracted_dir.join(path.strip_prefix(&content_root).unwrap()))
+                .collect();
+        }
+
+        let demo_launcher = demo_card_launcher(&written, &extracted_dir);
 
         // ZIPs that are really just installer wrappers around a CAB —
         // recurse so we get the proper PocketPC display metadata
@@ -1147,7 +1960,10 @@ impl Library {
             })
             .cloned()
             .collect();
-        if !nested_cabs.is_empty() {
+        if demo_launcher.is_none()
+            && gzga_collection_root(&written, &extracted_dir).is_none()
+            && !nested_cabs.is_empty()
+        {
             let main_cab = nested_cabs
                 .iter()
                 .find(|path| {
@@ -1173,8 +1989,9 @@ impl Library {
                 let name = cab.file_name().ok_or(LibraryError::NoExecutable)?;
                 fs::copy(cab, nested_dir.join(name))?;
             }
-            fs::remove_dir_all(&game_dir)?;
-            let result = self.import_cab(&staged_main);
+            let result = self
+                .import_cab(&staged_main)
+                .map(|entry| vec![entry.clone()]);
             let _ = fs::remove_dir_all(&nested_dir);
             return result;
         }
@@ -1198,27 +2015,29 @@ impl Library {
                 best = Some((path.clone(), meta.len()));
             }
         }
-        let (exe_abs, _) = best.ok_or(LibraryError::NoExecutable)?;
+        let is_demo_card = demo_launcher.is_some();
+        let exe_abs = if let Some(launcher) = demo_launcher {
+            log::info!("demo card launcher selected: {}", launcher.display());
+            launcher
+        } else {
+            best.ok_or(LibraryError::NoExecutable)?.0
+        };
         let executable = exe_abs
             .strip_prefix(&game_dir)
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|_| exe_abs.clone());
-        let display_name = written
-            .iter()
-            .find_map(|path| {
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .filter(|stem| !stem.eq_ignore_ascii_case("autorun"))
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| pretty_id(&id));
-        let rotation = default_rotation_for_game(&display_name, &executable);
+
+        let display_name = if is_demo_card {
+            "Demo Card".to_string()
+        } else {
+            pretty_id(&id)
+        };
         let entry = GameEntry {
             id: id.clone(),
             display_name,
             provider: None,
             executable,
-            source_cab: source_name,
+            source_cab: source_name.clone(),
             install_dir: None,
             install_dirs: Vec::new(),
             save_prefix: None,
@@ -1226,14 +2045,362 @@ impl Library {
             imported_at: now_unix_seconds(),
             settings: GameSettings {
                 cpu_backend: self.config.default_cpu_backend,
-                rotation,
                 ..GameSettings::default()
             },
             icon: extract_icon_png(&game_dir, &exe_abs),
             companions: record_extracted_libraries(&extracted_dir, &game_dir),
         };
 
-        self.commit_entry(&id, entry)
+        let giz_kind = detect_gizmondo_binary(&exe_abs);
+        let gzga_dir_count = if !is_demo_card {
+            written
+                .iter()
+                .filter(|p| is_guest_exe(p))
+                .filter_map(|p| gzga_game_directory(p, &extracted_dir))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        } else {
+            0
+        };
+        // A single-game ZIP carrying an AppyDroid-patched binary bypasses the
+        // retail GZGA Entry ID collapse so unlimited patched multi-carts can
+        // coexist side-by-side alongside retail Sega Classics (GZGA200011).
+        let is_patched_single_zip =
+            !is_demo_card && giz_kind == GizmondoBinaryKind::AppyDroidPatched && gzga_dir_count <= 1;
+
+        if !is_demo_card
+            && !is_patched_single_zip
+            && gzga_collection_root(&written, &extracted_dir).is_some()
+        {
+            return self.import_game_trees(staging, entry, &extracted_dir, &written, None);
+        }
+        let mut entry = entry;
+        let detected_serial = if !is_demo_card {
+            detect_gizmondo_title_id(&extracted_dir)
+        } else {
+            None
+        };
+        let is_custom_giz_zip = !is_demo_card
+            && (is_patched_single_zip
+                || (detected_serial.is_none() && giz_kind != GizmondoBinaryKind::None));
+
+        if is_custom_giz_zip {
+            let unique_id = self.allocate_custom_id(&id, &exe_abs);
+            entry.id = unique_id.clone();
+            entry.display_name = pretty_id(&unique_id);
+            entry.source_cab = format!("{CUSTOM_GIZMONDO_PREFIX}{source_name}");
+            entry.settings.screen = ScreenPref::Landscape;
+            if giz_kind == GizmondoBinaryKind::AppyDroidPatched {
+                entry.provider = Some("AppyDroid Multi-Cart".to_string());
+            }
+            if let Some(code) = detected_serial.or_else(|| {
+                matches!(
+                    giz_kind,
+                    GizmondoBinaryKind::AppyDroidPatched | GizmondoBinaryKind::SegaMobileWizardry
+                )
+                .then(|| "GZGA200011".to_string())
+            }) {
+                entry.install_dirs = vec![
+                    format!("\\SD Card\\{code}\\"),
+                    format!("\\Storage Card\\{code}\\"),
+                ];
+            }
+            let _ = fs::write(extracted_dir.join(CUSTOM_GIZMONDO_MARKER), b"");
+        } else if let Some(code) = detected_serial {
+            entry.id = code;
+            entry.display_name = gizmondo_titles::lookup(&entry.id)
+                .unwrap_or(&entry.id)
+                .to_owned();
+        }
+        let previous = self.previous_import(&entry.id, &source_name)?;
+        self.preserve_import_preferences(&mut entry, previous.as_ref(), &game_dir)?;
+        write_json(&game_dir.join("game.json"), &entry)?;
+        self.publish_staged_imports(staging, vec![(entry, game_dir, previous)], None)
+    }
+
+    fn previous_import(
+        &self,
+        id: &str,
+        source_name: &str,
+    ) -> Result<Option<GameEntry>, LibraryError> {
+        let matches: Vec<_> = self
+            .library
+            .games
+            .iter()
+            .filter(|game| {
+                game.id.eq_ignore_ascii_case(id)
+                    || !is_custom_gizmondo_entry(game, &self.root)
+                        && game
+                            .source_cab
+                            .strip_prefix("gzga-collection:")
+                            .is_some_and(|source| source.eq_ignore_ascii_case(source_name))
+                        && game_gizmondo_title_id(game, &self.root)
+                            .is_some_and(|code| code.eq_ignore_ascii_case(id))
+                    || !is_custom_gizmondo_entry(game, &self.root)
+                        && game.source_cab.eq_ignore_ascii_case(source_name)
+                        && !self.is_demo_card_entry(game)
+                        && game_gizmondo_title_id(game, &self.root)
+                            .is_some_and(|code| code.eq_ignore_ascii_case(id))
+                        && !game
+                            .executable_path(&self.root)
+                            .parent()
+                            .is_some_and(|parent| {
+                                fs::read_dir(parent).is_ok_and(|files| {
+                                    files.flatten().any(|file| {
+                                        file.file_name()
+                                            .to_string_lossy()
+                                            .eq_ignore_ascii_case("multiboot.hog")
+                                    })
+                                })
+                            })
+            })
+            .cloned()
+            .collect();
+        if matches.len() > 1 {
+            return Err(LibraryError::InvalidId(format!(
+                "multiple existing imports for {id}"
+            )));
+        }
+        Ok(matches.into_iter().next())
+    }
+
+    fn preserve_import_preferences(
+        &self,
+        entry: &mut GameEntry,
+        previous: Option<&GameEntry>,
+        staged: &Path,
+    ) -> Result<(), LibraryError> {
+        if let Some(previous) = previous {
+            entry.settings = previous.settings.clone();
+            entry.display_name = previous.display_name.clone();
+            let saves = previous.save_dir(&self.root);
+            if saves.is_dir() {
+                for file in import_tree_files(&saves)? {
+                    let dest = staged
+                        .join(save_data::SAVE_DIR_NAME)
+                        .join(file.strip_prefix(&saves).unwrap());
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::copy(file, dest)?;
+                }
+            }
+        }
+        let gizmondo = entry.source_cab.starts_with("gzga-collection:")
+            || entry.source_cab.starts_with(CUSTOM_GIZMONDO_PREFIX)
+            || staged.join("extracted").join(CUSTOM_GIZMONDO_MARKER).is_file()
+            || is_gizmondo_title_id(&entry.id)
+            || has_gizmondo_marker(&staged.join("extracted"));
+        if gizmondo {
+            if let Some(icon) = cartridge_artwork(staged, &staged.join(&entry.executable)) {
+                entry.icon = Some(icon);
+            }
+        } else if previous.is_none()
+            && entry.settings.rotation == RotationPref::None
+            && entry.executable.file_stem().is_some_and(|name| {
+                name.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("cod2")
+            })
+        {
+            entry.settings.rotation = RotationPref::Cw90;
+        }
+        Ok(())
+    }
+
+    /// Move each GZGA's contents into its ordinary extracted directory. The
+    /// ZIP's outer folders never become part of the installed game's path.
+    fn import_game_trees(
+        &mut self,
+        staging: tempfile::TempDir,
+        source: GameEntry,
+        extracted: &Path,
+        files: &[PathBuf],
+        remove_card: Option<GameEntry>,
+    ) -> Result<Vec<GameEntry>, LibraryError> {
+        let mut games = std::collections::BTreeMap::new();
+        for exe in files.iter().filter(|p| is_guest_exe(p)) {
+            let directory = if remove_card.is_some() {
+                if exe.parent() == Some(extracted) {
+                    continue;
+                }
+                let Some(first) = exe
+                    .strip_prefix(extracted)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                else {
+                    continue;
+                };
+                extracted.join(first.as_os_str())
+            } else {
+                let Some(directory) = gzga_game_directory(exe, extracted) else {
+                    continue;
+                };
+                directory
+            };
+            let preferred = exe
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("autorun.exe"));
+            if preferred || !games.contains_key(&directory) {
+                games.insert(directory, exe.clone());
+            }
+        }
+        if games.is_empty() {
+            return Err(LibraryError::NoExecutable);
+        }
+        let shared: Vec<_> = files
+            .iter()
+            .filter(|file| {
+                // A collection is a set of independent card directories, not
+                // a shared installation. Only demo-card splits copy shared files.
+                remove_card.is_some()
+                    && gzga_game_directory(file, extracted).is_none()
+                    && !is_guest_exe(file)
+                    && !games.keys().any(|directory| file.starts_with(directory))
+            })
+            .filter(|file| {
+                !file
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("multiboot.hog"))
+            })
+            .cloned()
+            .collect();
+        let mut ids = std::collections::BTreeSet::new();
+        for directory in games.keys() {
+            let folder = directory.file_name().unwrap().to_string_lossy();
+            let id = if is_gizmondo_title_id(&folder) {
+                folder.to_ascii_uppercase()
+            } else {
+                sanitize_id(Some(&folder))
+            };
+            if !ids.insert(id.clone()) {
+                return Err(LibraryError::InvalidId(format!(
+                    "duplicate GZGA directory {id}"
+                )));
+            }
+        }
+        let mut prepared = Vec::new();
+        for (directory, exe) in games {
+            let folder = directory.file_name().unwrap().to_string_lossy();
+            let id = if is_gizmondo_title_id(&folder) {
+                folder.to_ascii_uppercase()
+            } else {
+                sanitize_id(Some(&folder))
+            };
+            let previous = self.previous_import(&id, &source.source_cab)?;
+            let destination = staging.path().join("entries").join(&id);
+            fs::create_dir_all(&destination)?;
+            let relative_exe = exe.strip_prefix(&directory).unwrap().to_path_buf();
+            fs::rename(&directory, destination.join("extracted"))?;
+            for file in &shared {
+                let Ok(relative) = file.strip_prefix(directory.parent().unwrap()) else {
+                    continue;
+                };
+                let dest = destination.join("extracted").join(relative);
+                if !dest.exists() {
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::copy(file, dest)?;
+                }
+            }
+            let mut entry = source.clone();
+            entry.id = id.clone();
+            entry.display_name = gizmondo_titles::lookup(&id).unwrap_or(&id).to_owned();
+            entry.source_cab = format!(
+                "{}:{}",
+                if is_gizmondo_title_id(&id) {
+                    "gzga-collection"
+                } else {
+                    "demo-card"
+                },
+                source.source_cab
+            );
+            entry.executable = PathBuf::from("extracted").join(relative_exe);
+            // Keep SDK absolute serial paths working after removing the host
+            // GZGA wrapper. These are existing frontend mount aliases.
+            entry.install_dirs = vec![
+                format!("\\SD Card\\{folder}\\"),
+                format!("\\Storage Card\\{folder}\\"),
+            ];
+            entry.icon = extract_icon_png(&destination, &destination.join(&entry.executable));
+            entry.companions =
+                record_extracted_libraries(&destination.join("extracted"), &destination);
+            self.preserve_import_preferences(&mut entry, previous.as_ref(), &destination)?;
+            write_json(&destination.join("game.json"), &entry)?;
+            prepared.push((entry, destination, previous));
+        }
+        self.publish_staged_imports(staging, prepared, remove_card)
+    }
+
+    /// Publish one catalog update only after all game files are ready. Existing
+    /// installations stay recoverable until that update succeeds.
+    fn publish_staged_imports(
+        &mut self,
+        staging: tempfile::TempDir,
+        prepared: Vec<(GameEntry, PathBuf, Option<GameEntry>)>,
+        remove_card: Option<GameEntry>,
+    ) -> Result<Vec<GameEntry>, LibraryError> {
+        for (entry, _, previous) in &prepared {
+            let destination = self.root.join(entry.relative_dir());
+            if destination.exists()
+                && !previous
+                    .as_ref()
+                    .is_some_and(|old| old.id.eq_ignore_ascii_case(&entry.id))
+            {
+                return Err(LibraryError::InvalidId(format!(
+                    "destination already exists: {}",
+                    destination.display()
+                )));
+            }
+        }
+        let mut next = self.library.clone();
+        let mut backups = Vec::new();
+        let mut installed = Vec::new();
+        let result = (|| -> Result<(), LibraryError> {
+            for (index, (entry, directory, previous)) in prepared.iter().enumerate() {
+                if let Some(previous) = previous {
+                    let original = self.root.join(previous.relative_dir());
+                    if original.exists() {
+                        let backup = staging.path().join(format!("backup-{index}"));
+                        fs::rename(&original, &backup)?;
+                        backups.push((original, backup));
+                    }
+                    next.games.retain(|game| game.id != previous.id);
+                }
+                let destination = self.root.join(entry.relative_dir());
+                fs::rename(directory, &destination)?;
+                installed.push(destination);
+                next.games.retain(|game| game.id != entry.id);
+                next.games.push(entry.clone());
+            }
+            if let Some(card) = &remove_card {
+                let original = self.root.join(card.relative_dir());
+                let backup = staging.path().join("backup-card");
+                fs::rename(&original, &backup)?;
+                backups.push((original, backup));
+                next.games.retain(|game| game.id != card.id);
+            }
+            next.games
+                .sort_by(|a, b| a.display_name.cmp(&b.display_name));
+            write_json(&self.root.join("library.json"), &next)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut restored = true;
+            for directory in installed.iter().rev() {
+                restored &= fs::remove_dir_all(directory).is_ok();
+            }
+            for (original, backup) in backups.iter().rev() {
+                restored &= fs::rename(backup, original).is_ok();
+            }
+            if !restored {
+                let recovery = staging.keep();
+                log::error!(
+                    "import rollback incomplete; retained recovery files at {}",
+                    recovery.display()
+                );
+            }
+            return Err(error);
+        }
+        self.library = next;
+        Ok(prepared.into_iter().map(|(entry, _, _)| entry).collect())
     }
 
     /// Import a RAR archive containing a Pocket PC game.
@@ -1301,11 +2468,9 @@ impl Library {
             .strip_prefix(&game_dir)
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|_| exe_abs.clone());
-        let display_name = pretty_id(&id);
-        let rotation = default_rotation_for_game(&display_name, &executable);
         let entry = GameEntry {
             id: id.clone(),
-            display_name,
+            display_name: pretty_id(&id),
             provider: None,
             executable,
             source_cab: source_name,
@@ -1316,7 +2481,6 @@ impl Library {
             imported_at: now_unix_seconds(),
             settings: GameSettings {
                 cpu_backend: self.config.default_cpu_backend,
-                rotation,
                 ..GameSettings::default()
             },
             icon: extract_icon_png(&game_dir, &exe_abs),
@@ -1345,10 +2509,95 @@ impl Library {
         }
     }
 
+    /// Identify an already imported card before asking how it should appear.
+    pub fn is_demo_card(&self, id: &str) -> bool {
+        self.get(id)
+            .is_some_and(|entry| self.is_demo_card_entry(entry))
+    }
+
+    /// Separate titles into independent directories. Keep shared root resources
+    /// and original SD-card paths, but exclude the other games' directory trees.
+    pub fn split_demo_card(&mut self, id: &str) -> Result<Vec<GameEntry>, LibraryError> {
+        let source = self
+            .get(id)
+            .cloned()
+            .ok_or_else(|| LibraryError::NotFound(id.into()))?;
+        if !self.is_demo_card_entry(&source) {
+            return Err(LibraryError::NoExecutable);
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".gzga-import-")
+            .tempdir_in(self.root.join("games"))?;
+        let extracted = staging.path().join("card");
+        fs::create_dir_all(&extracted)?;
+        let card_root = source.extracted_dir(&self.root);
+        let mut files = Vec::new();
+        for file in import_tree_files(&card_root)? {
+            let dest = extracted.join(file.strip_prefix(&card_root).unwrap());
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::copy(file, &dest)?;
+            files.push(dest);
+        }
+        self.import_game_trees(staging, source.clone(), &extracted, &files, Some(source))
+    }
+
+    fn is_demo_card_entry(&self, entry: &GameEntry) -> bool {
+        if entry.source_cab.starts_with("gzga-collection:")
+            || entry.source_cab.starts_with("demo-card:")
+        {
+            return false;
+        }
+        let exe = entry.executable_path(&self.root);
+        if !exe
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("autorun.exe"))
+            || exe.parent() != Some(entry.extracted_dir(&self.root).as_path())
+        {
+            return false;
+        }
+        exe.parent()
+            .and_then(|p| fs::read_dir(p).ok())
+            .is_some_and(|files| {
+                files.flatten().any(|f| {
+                    f.file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("multiboot.hog")
+                        && f.file_type().is_ok_and(|kind| kind.is_file())
+                })
+            })
+    }
+
     /// Persist `entry` and return a stable reference. Replaces any
     /// existing game with the same id.
-    fn commit_entry(&mut self, id: &str, entry: GameEntry) -> Result<&GameEntry, LibraryError> {
+    fn commit_entry(&mut self, id: &str, mut entry: GameEntry) -> Result<&GameEntry, LibraryError> {
         let game_dir = self.root.join("games").join(id);
+        if !is_gizmondo_game(&entry, &self.root)
+            && entry.executable.file_stem().is_some_and(|name| {
+                name.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("cod2")
+            })
+            && entry.settings.rotation == RotationPref::None
+        {
+            entry.settings.rotation = RotationPref::Cw90;
+        }
+        if is_gizmondo_game(&entry, &self.root) && !self.is_demo_card_entry(&entry) {
+            if let Some(icon) = cartridge_artwork(&game_dir, &entry.executable_path(&self.root)) {
+                entry.icon = Some(icon);
+            }
+        }
+        // A known static title is the suggestion; BMP artwork remains intact.
+        // Custom/patched binaries keep their custom filename-derived titles.
+        if is_gizmondo_game(&entry, &self.root)
+            && !self.is_demo_card_entry(&entry)
+            && !is_custom_gizmondo_entry(&entry, &self.root)
+        {
+            if let Some(title) = game_gizmondo_title_id(&entry, &self.root)
+                .and_then(|id| gizmondo_titles::lookup(&id))
+            {
+                entry.display_name = title.to_owned();
+            }
+        }
         // Persist a per-game manifest so the game directory is
         // self-describing.
         write_json(&game_dir.join("game.json"), &entry)?;
@@ -1378,6 +2627,33 @@ impl Library {
         }
         self.library.games.retain(|g| g.id != id);
         self.save()
+    }
+
+    /// Change only the display name, preserving the stable id and all paths.
+    /// Commit both manifests before publishing the new in-memory entry.
+    pub fn rename_game(&mut self, id: &str, name: &str) -> Result<(), LibraryError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(LibraryError::InvalidName);
+        }
+        let original = self
+            .get(id)
+            .ok_or_else(|| LibraryError::NotFound(id.into()))?
+            .clone();
+        let mut next = self.library.clone();
+        let game = next.games.iter_mut().find(|g| g.id == id).unwrap();
+        game.display_name = name.into();
+        let renamed = game.clone();
+        next.games
+            .sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        let manifest = self.root.join("games").join(id).join("game.json");
+        write_json(&manifest, &renamed)?;
+        if let Err(error) = write_json(&self.root.join("library.json"), &next) {
+            let _ = write_json(&manifest, &original);
+            return Err(error);
+        }
+        self.library = next;
+        Ok(())
     }
 
     /// Update the per-game settings and save the library.
@@ -1812,8 +3088,10 @@ fn pretty_id(id: &str) -> String {
     let mut new_word = true;
     for ch in cleaned.chars() {
         if ch == ' ' {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
             new_word = true;
-            out.push(' ');
         } else if new_word {
             out.extend(ch.to_uppercase());
             new_word = false;
@@ -1881,6 +3159,58 @@ impl PeSniff {
     fn is_dll(self) -> bool {
         (self.characteristics & IMAGE_FILE_DLL) != 0
     }
+}
+
+/// Resolve an executable's nearest GZGA directory inside this extraction.
+fn gzga_game_directory(exe: &Path, extracted: &Path) -> Option<PathBuf> {
+    exe.parent()?
+        .ancestors()
+        .take_while(|p| p.starts_with(extracted))
+        .find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                name.to_ascii_uppercase().starts_with("GZGA") && is_gizmondo_title_id(name)
+            })
+        })
+        .map(Path::to_path_buf)
+}
+
+fn gzga_collection_root(files: &[PathBuf], extracted: &Path) -> Option<PathBuf> {
+    files
+        .iter()
+        .any(|p| is_guest_exe(p) && gzga_game_directory(p, extracted).is_some())
+        .then(|| extracted.to_path_buf())
+}
+
+/// Only the supported autorun.exe/multiboot.hog pair at the ZIP root is
+/// a demo card. A pair inside a GZGA directory belongs to that game.
+fn demo_card_launcher(files: &[PathBuf], extracted: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("autorun.exe"))
+                && is_guest_exe(path)
+                && path.parent() == Some(extracted)
+                && files.iter().any(|hog| {
+                    hog.parent() == path.parent()
+                        && hog
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.eq_ignore_ascii_case("multiboot.hog"))
+                        && hog.is_file()
+                })
+        })
+        .collect();
+    candidates.sort_by_key(|path| path.components().count());
+    let first = candidates.first()?;
+    if candidates
+        .get(1)
+        .is_some_and(|second| second.components().count() == first.components().count())
+    {
+        return None;
+    }
+    Some((*first).clone())
 }
 
 /// Cheap PE header sniff: read the COFF machine and characteristics
@@ -2092,28 +3422,6 @@ fn extract_icon_png(game_dir: &Path, exe_abs: &Path) -> Option<PathBuf> {
     Some(PathBuf::from("icon.png"))
 }
 
-/// Keep 3D Air Disc's 240x320 guest geometry while presenting its landscape UI.
-fn default_rotation_for_game(display_name: &str, executable: &Path) -> RotationPref {
-    fn is_air_disc_name(name: &str) -> bool {
-        name.chars()
-            .filter(|ch| ch.is_ascii_alphanumeric())
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect::<String>()
-            == "3dairdisc"
-    }
-
-    if is_air_disc_name(display_name)
-        || executable
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_air_disc_name)
-    {
-        RotationPref::Cw90
-    } else {
-        RotationPref::None
-    }
-}
-
 /// Guess the display geometry a cabinet was built for.
 ///
 /// Windows Mobile games ship one build per handset and hard-code that
@@ -2143,15 +3451,8 @@ fn guess_screen(
     entry_point: &Path,
     files: &[pocket_cab::CabFile],
     app_name: Option<&str>,
-    provider: Option<&str>,
 ) -> ScreenPref {
     const LANDSCAPE_TAGS: [&str; 5] = ["moto_q", "motoq", "_q9", "_q8", "_q11"];
-    // Gameloft's UNO CAB calls itself only "UNO" but ships the WVGA build.
-    if provider.is_some_and(|name| name.eq_ignore_ascii_case("Gameloft"))
-        && app_name.is_some_and(|name| name.eq_ignore_ascii_case("UNO"))
-    {
-        return ScreenPref::Wvga;
-    }
     const WVGA_TAGS: [&str; 7] = [
         "wvga", "touch_hd", "hd2", "hd7", "hd_game", "480x800", "asphalt4",
     ];
@@ -2175,8 +3476,179 @@ fn guess_screen(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deadzone_defaults_and_per_game_json_roundtrip() {
+        use super::*;
+        let default = LauncherConfig::default();
+        assert!(default.gpu_renderer);
+        assert_eq!(default.anisotropic_filtering, 0);
+        let mut legacy = serde_json::to_value(&default).unwrap();
+        legacy.as_object_mut().unwrap().remove("gpu_renderer");
+        assert!(
+            serde_json::from_value::<LauncherConfig>(legacy.clone())
+                .unwrap()
+                .gpu_renderer
+        );
+        legacy["gpu_renderer"] = serde_json::json!(false);
+        assert!(
+            !serde_json::from_value::<LauncherConfig>(legacy)
+                .unwrap()
+                .gpu_renderer
+        );
+        let settings: GameSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.dpad_deadzone, DpadDeadzone::Large);
+        assert_eq!(settings.gpu_renderer, None);
+        assert_eq!(settings.anisotropic_filtering, None);
+        let gpu = GameSettings {
+            gpu_renderer: Some(true),
+            ..GameSettings::default()
+        };
+        let decoded: GameSettings =
+            serde_json::from_str(&serde_json::to_string(&gpu).unwrap()).unwrap();
+        assert_eq!(decoded.gpu_renderer, Some(true));
+        for zone in DpadDeadzone::ALL {
+            let settings = GameSettings {
+                dpad_deadzone: zone,
+                ..GameSettings::default()
+            };
+            let restored: GameSettings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored.dpad_deadzone, zone);
+            assert!(zone.stick_threshold(true) < zone.stick_threshold(false));
+        }
+        assert_eq!(DpadDeadzone::Small.touch_radius(), 0.16);
+        assert_eq!(DpadDeadzone::Large.touch_radius(), 0.45);
+    }
+
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn edition_settings_save_without_replacing_the_other_edition() {
+        let root = tempfile::tempdir().unwrap();
+        let other = if cfg!(feature = "steam-deck") {
+            "config.json"
+        } else {
+            "config-steamdeck.json"
+        };
+        let original = br#"{"schema_version":1,"colors_language":"fr","fullscreen":true}"#;
+        fs::write(root.path().join(other), original).unwrap();
+        let mut library = Library::open(root.path()).unwrap();
+        library.config_mut().fullscreen = false;
+        library.save().unwrap();
+        assert_eq!(fs::read(root.path().join(other)).unwrap(), original);
+        assert!(root.path().join(CONFIG_FILE_NAME).is_file());
+        assert!(!Library::open(root.path()).unwrap().config().fullscreen);
+    }
+
+    #[test]
+    fn colors_language_eligibility_uses_title_id_not_display_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut game: GameEntry = serde_json::from_value(serde_json::json!({
+            "id": "test", "display_name": "Renamed game", "source_cab": "game.zip",
+            "executable": "extracted/GZGA200015/autorun.exe", "imported_at": 0
+        }))
+        .unwrap();
+        assert!(is_colors_game(&game, root.path()));
+        game.executable = "extracted/gzga270015/autorun.exe".into();
+        assert!(is_colors_game(&game, root.path()));
+        game.display_name = "Colors".into();
+        game.executable = "extracted/GZGA200016/autorun.exe".into();
+        assert!(!is_colors_game(&game, root.path()));
+    }
+
+    #[test]
+    fn colors_launch_choices_use_local_files_and_remember_only_available_languages() {
+        let root = tempfile::tempdir().unwrap();
+        let mut game: GameEntry = serde_json::from_value(serde_json::json!({
+            "id": "GZGA200015", "display_name": "Custom name", "source_cab": "game.zip",
+            "executable": "extracted/Colors.exe", "imported_at": 0
+        }))
+        .unwrap();
+        let card = game.extracted_dir(root.path());
+        fs::create_dir_all(&card).unwrap();
+        assert!(is_colors_game(&game, root.path()));
+        assert!(colors_languages(&game, root.path()).is_empty());
+        fs::write(card.join("bstrings.ENG"), b"english").unwrap();
+        assert_eq!(colors_languages(&game, root.path()).len(), 1);
+        assert_eq!(
+            colors_launch_language(&game, root.path(), "french"),
+            "english"
+        );
+        fs::write(card.join("BSTRINGS.FRA"), b"french").unwrap();
+        fs::write(card.join("bstrings.fre"), b"same language alias").unwrap();
+        fs::write(card.join("bstrings.xyz"), b"unknown").unwrap();
+        assert_eq!(
+            colors_languages(&game, root.path())
+                .iter()
+                .map(|l| l.id)
+                .collect::<Vec<_>>(),
+            vec!["english", "french"]
+        );
+        assert_eq!(
+            colors_launch_language(&game, root.path(), "french"),
+            "french"
+        );
+        assert_eq!(
+            colors_launch_language(&game, root.path(), "german"),
+            "english"
+        );
+        game.id = "GZGA270015".into();
+        let other = game.extracted_dir(root.path());
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("bstrings.ita"), b"italian").unwrap();
+        assert_eq!(
+            colors_launch_language(&game, root.path(), "french"),
+            "italian"
+        );
+        assert_eq!(colors_languages(&game, root.path()).len(), 1);
+        fs::write(other.join("bstrings.spa"), b"spanish").unwrap();
+        assert_eq!(
+            colors_launch_language(&game, root.path(), "french"),
+            "italian"
+        );
+        for id in ["GZGA800015", "GZGA900015", "GZGA200016"] {
+            game.id = id.into();
+            assert!(!is_colors_game(&game, root.path()));
+            assert!(colors_languages(&game, root.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn colors_configuration_migrates_defaults_and_roundtrips_player_settings() {
+        let old: LauncherConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.colors_server_url, default_colors_server_url());
+        assert_eq!(
+            LauncherConfig::default().colors_server_url,
+            default_colors_server_url()
+        );
+        for value in ["", "   "] {
+            let config: LauncherConfig =
+                serde_json::from_value(serde_json::json!({"colors_server_url": value})).unwrap();
+            assert_eq!(config.colors_server_url, default_colors_server_url());
+        }
+        assert_eq!(old.colors_language, "english");
+        assert!(old.colors_terminal_id.is_empty());
+        assert!(old.gprs_enabled);
+        assert!(!old.gps_fixed_enabled);
+        let mut updated = old;
+        updated.colors_server_url = "https://colors.example.org".into();
+        updated.colors_terminal_id = "Player-A".into();
+        updated.colors_language = "french".into();
+        updated.gprs_enabled = false;
+        updated.gps_fixed_enabled = true;
+        updated.gps_fixed_latitude = -33.1234567;
+        updated.gps_fixed_longitude = 151.7654321;
+        let decoded: LauncherConfig =
+            serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
+        assert_eq!(decoded.colors_server_url, updated.colors_server_url);
+        assert_eq!(decoded.colors_terminal_id, updated.colors_terminal_id);
+        assert_eq!(decoded.colors_language, "french");
+        assert!(!decoded.gprs_enabled);
+        assert!(decoded.gps_fixed_enabled);
+        assert_eq!(decoded.gps_fixed_latitude, -33.1234567);
+        assert_eq!(decoded.gps_fixed_longitude, 151.7654321);
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         // Tests run in parallel and `now_unix_seconds` has one-second
@@ -2337,16 +3809,37 @@ mod tests {
         let mut lib = Library::open(&root).unwrap();
         lib.config_mut().verbosity = 2;
         lib.config_mut().show_fps = false;
+        lib.config_mut().upscale_filter = "smaa_soft".into();
         lib.save().unwrap();
 
         let lib2 = Library::open(&root).unwrap();
         assert_eq!(lib2.config().verbosity, 2);
         assert!(!lib2.config().show_fps);
+        assert_eq!(lib2.config().upscale_filter, "smaa_soft");
 
         lib.config_mut().orientation = "landscape".to_string();
         lib.save().unwrap();
         let lib3 = Library::open(&root).unwrap();
         assert_eq!(lib3.config().orientation, "landscape");
+    }
+
+    #[test]
+    fn missing_api_logging_defaults_on_for_old_configs_and_persists_off() {
+        let root = tmpdir("missing_api_log");
+        let mut lib = Library::open(&root).unwrap();
+        assert!(lib.config().log_unimplemented_apis);
+        fs::write(root.join(CONFIG_FILE_NAME), br#"{"schema_version":1}"#).unwrap();
+        lib = Library::open(&root).unwrap();
+        assert!(lib.config().log_unimplemented_apis);
+        assert_eq!(lib.config().upscale_filter, "reconstruction");
+        lib.config_mut().log_unimplemented_apis = false;
+        lib.save().unwrap();
+        assert!(
+            !Library::open(&root)
+                .unwrap()
+                .config()
+                .log_unimplemented_apis
+        );
     }
 
     #[test]
@@ -2368,12 +3861,80 @@ mod tests {
             "last_import_dir": null,
         });
         fs::write(
-            root2.join("config.json"),
+            root2.join(CONFIG_FILE_NAME),
             serde_json::to_vec_pretty(&legacy_config).unwrap(),
         )
         .unwrap();
         let lib2 = Library::open(&root2).unwrap();
         assert!(lib2.config().show_fps);
+    }
+
+    #[test]
+    fn gpu_settings_survive_native_write_and_library_reopen() {
+        let root = tmpdir("gpu_persistence");
+        let mut lib = Library::open(&root).unwrap();
+        let entry = entry_with_install_dir(Some("\\Program Files\\Spore"));
+        let id = entry.id.clone();
+        lib.library.games.push(entry);
+        lib.save().unwrap();
+        for global in [true, false] {
+            for game in [Some(true), Some(false), None] {
+                for level in [None, Some(0), Some(2), Some(4), Some(8)] {
+                    let mut lib = Library::open(&root).unwrap();
+                    // Same JSON boundaries as the Android JNI write methods.
+                    let mut config = serde_json::to_value(lib.config()).unwrap();
+                    config["gpu_renderer"] = serde_json::json!(global);
+                    config["anisotropic_filtering"] = serde_json::json!(8);
+                    *lib.config_mut() = serde_json::from_value(config).unwrap();
+                    lib.save().unwrap();
+                    let mut settings =
+                        serde_json::to_value(&lib.get(&id).unwrap().settings).unwrap();
+                    settings["gpu_renderer"] = serde_json::json!(game);
+                    settings["anisotropic_filtering"] = serde_json::json!(level);
+                    lib.update_settings(&id, serde_json::from_value(settings).unwrap())
+                        .unwrap();
+                    let reopened = Library::open(&root).unwrap();
+                    assert_eq!(reopened.config().gpu_renderer, global);
+                    assert_eq!(reopened.config().anisotropic_filtering, 8);
+                    assert_eq!(
+                        reopened.get(&id).unwrap().settings.anisotropic_filtering,
+                        level
+                    );
+                    assert_eq!(reopened.get(&id).unwrap().settings.gpu_renderer, game);
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_game_persists_both_manifests_without_changing_identity() {
+        let root = tmpdir("rename");
+        let mut lib = Library::open(&root).unwrap();
+        let original = entry_with_install_dir(Some("\\Program Files\\Spore"));
+        lib.library.games.push(original.clone());
+        lib.save().unwrap();
+        lib.rename_game(&original.id, "  01 — Spore  ").unwrap();
+        let reopened = Library::open(&root).unwrap();
+        let game = reopened.get(&original.id).unwrap();
+        assert_eq!(game.display_name, "01 — Spore");
+        assert_eq!(game.id, original.id);
+        assert_eq!(game.executable, original.executable);
+        assert_eq!(game.install_dir, original.install_dir);
+        let manifest: GameEntry =
+            serde_json::from_slice(&fs::read(root.join("games/spore/game.json")).unwrap()).unwrap();
+        assert_eq!(manifest.display_name, game.display_name);
+        let before = fs::read(root.join("library.json")).unwrap();
+        assert!(matches!(
+            lib.rename_game(&original.id, "   "),
+            Err(LibraryError::InvalidName)
+        ));
+        assert!(matches!(
+            lib.rename_game("missing", "Name"),
+            Err(LibraryError::NotFound(_))
+        ));
+        assert_eq!(fs::read(root.join("library.json")).unwrap(), before);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2388,22 +3949,6 @@ mod tests {
     fn pretty_id_titlecases_words() {
         assert_eq!(pretty_id("jumpy_ball"), "Jumpy Ball");
         assert_eq!(pretty_id("foo-bar.baz"), "Foo Bar Baz");
-    }
-
-    #[test]
-    fn air_disc_import_defaults_to_clockwise_presentation_rotation() {
-        assert_eq!(
-            default_rotation_for_game("3D Air Disc", Path::new("3DAirDisc.exe")),
-            RotationPref::Cw90
-        );
-        assert_eq!(
-            default_rotation_for_game("Imported title", Path::new("3DAirDisc.exe")),
-            RotationPref::Cw90
-        );
-        assert_eq!(
-            default_rotation_for_game("Unrelated title", Path::new("unrelated.exe")),
-            RotationPref::None
-        );
     }
 
     #[test]
@@ -2447,7 +3992,7 @@ mod tests {
             "last_import_dir": null,
         });
         fs::write(
-            root.join("config.json"),
+            root.join(CONFIG_FILE_NAME),
             serde_json::to_vec_pretty(&legacy_config).unwrap(),
         )
         .unwrap();
@@ -2484,6 +4029,883 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn wrapped_launcher_card_root_preserves_shared_card_layout_and_split_titles() {
+        let root = tempfile::tempdir().unwrap();
+        let mut game: GameEntry = serde_json::from_value(serde_json::json!({
+            "id":"card", "display_name":"Demo Card", "source_cab":"card.zip",
+            "executable":"extracted/14 - Complete Set of Games/autorun.exe", "imported_at":0
+        }))
+        .unwrap();
+        let card = game
+            .executable_path(root.path())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(card.join("GZGA900016")).unwrap();
+        fs::write(card.join("MULTIBOOT.HOG"), b"WART3.00").unwrap();
+        assert_eq!(game.gizmondo_card_root(root.path()), card);
+        assert!(game
+            .gizmondo_card_root(root.path())
+            .join("GZGA900016")
+            .is_dir());
+        fs::remove_file(card.join("MULTIBOOT.HOG")).unwrap();
+        assert_eq!(
+            game.gizmondo_card_root(root.path()),
+            game.extracted_dir(root.path())
+        );
+        fs::write(card.join("multiboot.hog"), b"WART3.00").unwrap();
+        game.source_cab = "demo-card:card.zip".into();
+        assert_eq!(
+            game.gizmondo_card_root(root.path()),
+            game.extracted_dir(root.path())
+        );
+        game.source_cab = "flat.zip".into();
+        game.executable = "extracted/autorun.exe".into();
+        fs::write(
+            game.extracted_dir(root.path()).join("multiboot.hog"),
+            b"WART3.00",
+        )
+        .unwrap();
+        assert_eq!(
+            game.gizmondo_card_root(root.path()),
+            game.extracted_dir(root.path())
+        );
+    }
+
+    #[test]
+    fn demo_card_zip_keeps_launcher_over_larger_games_and_nested_cabs() {
+        use std::io::Write;
+        for wrapper in [""] {
+            let root = tmpdir("demo_card_zip");
+            fs::create_dir_all(&root).unwrap();
+            let launcher = root.join("fixture.exe");
+            write_pe_importing(&launcher, &[]);
+            let bytes = fs::read(&launcher).unwrap();
+            let mut larger = bytes.clone();
+            larger.resize(bytes.len() + 4096, 0);
+            let archive_path = root.join("Demo.zip");
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            for (name, data) in [
+                ("GZGA200024/autorun.exe", larger.as_slice()),
+                ("GZGA200024/helper.cab", b"not a cabinet".as_slice()),
+                ("MuLtIbOoT.HoG", b"WART3.00".as_slice()),
+                ("AuToRuN.ExE", bytes.as_slice()),
+            ] {
+                archive
+                    .start_file(
+                        format!("{wrapper}{name}"),
+                        zip::write::FileOptions::default(),
+                    )
+                    .unwrap();
+                archive.write_all(data).unwrap();
+            }
+            archive.finish().unwrap();
+            let library_root = root.join("library");
+            let mut library = Library::open(&library_root).unwrap();
+            let entry = library.import_zip(&archive_path).unwrap().clone();
+            assert_eq!(
+                entry.executable,
+                PathBuf::from(format!("extracted/{wrapper}AuToRuN.ExE"))
+            );
+            assert!(entry.executable_path(&library_root).is_file());
+            assert_eq!(entry.display_name, "Demo Card");
+            let reopened = Library::open(&library_root).unwrap();
+            assert_eq!(reopened.library.games[0].executable, entry.executable);
+            assert_eq!(reopened.library.games[0].display_name, "Demo Card");
+            let manifest: GameEntry = serde_json::from_slice(
+                &fs::read(library_root.join("games").join(&entry.id).join("game.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest.executable, entry.executable);
+            assert_eq!(manifest.display_name, "Demo Card");
+            assert!(library_root
+                .join("games")
+                .join(&entry.id)
+                .join(format!("extracted/{wrapper}GZGA200024/helper.cab"))
+                .is_file());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn gzap_artwork_handles_bootstrap_and_nested_executable_without_borrowing() {
+        let root = tmpdir("gzap_artwork");
+        let extracted = root.join("extracted");
+        let card = extracted.join("GZAP200001");
+        fs::create_dir_all(card.join("bin")).unwrap();
+        let bitmap = card.join("CoPilot.bmp");
+        image::RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30]))
+            .save_with_format(&bitmap, image::ImageFormat::Bmp)
+            .unwrap();
+        for exe in [extracted.join("CoPilot.exe"), card.join("bin/CoPilot.exe")] {
+            assert_eq!(
+                cartridge_artwork(&root, &exe),
+                Some(PathBuf::from("cartridge.png"))
+            );
+            let image = image::open(root.join("cartridge.png")).unwrap();
+            assert_eq!((image.width(), image.height()), (4, 2));
+        }
+        // Multiple application cards are ambiguous for a root bootstrap.
+        fs::create_dir_all(extracted.join("GZAP200006")).unwrap();
+        assert_eq!(
+            cartridge_artwork(&root, &extracted.join("CoPilot.exe")),
+            None
+        );
+        assert_eq!(gizmondo_titles::lookup("GZAP200001"), Some("Copilot UK"));
+        assert_eq!(
+            gizmondo_titles::lookup("GZAP200006"),
+            Some("Gizmondo Navigator USA West")
+        );
+        assert!(is_gizmondo_title_id("GZAP200001"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn real_cartridge_bmp_supplies_artwork_without_changing_name() {
+        let root = tmpdir("cartridge_bmp");
+        let card = root.join("games/test/extracted/GZGA200001");
+        fs::create_dir_all(&card).unwrap();
+        fs::write(card.join("GZGA200001"), b"marker").unwrap();
+        let exe = card.join("autorun.exe");
+        write_pe_importing(&exe, &[]);
+        image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]))
+            .save_with_format(card.join("My Game.bmp"), image::ImageFormat::Bmp)
+            .unwrap();
+        assert_eq!(
+            cartridge_artwork(&root, &exe),
+            Some(PathBuf::from("cartridge.png"))
+        );
+        assert!(root.join("cartridge.png").is_file());
+        let mut library = Library::open(&root).unwrap();
+        let game: GameEntry = serde_json::from_value(serde_json::json!({
+            "id": "test", "display_name": "Import fallback", "source_cab": "game.zip",
+            "executable": "extracted/GZGA200001/autorun.exe", "imported_at": 0
+        }))
+        .unwrap();
+        let entry = library.commit_entry("test", game).unwrap();
+        assert_eq!(entry.display_name, "Import fallback");
+        assert_eq!(entry.icon, Some(PathBuf::from("cartridge.png")));
+        // ZIP fallback must not borrow a title from any resource filename either.
+        use std::io::Write;
+        let archive_path = root.join("Archive_Name.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        for (name, data) in [
+            ("GZGA200001/autorun.exe", fs::read(&exe).unwrap()),
+            (
+                "GZGA200001/My Game.bmp",
+                fs::read(card.join("My Game.bmp")).unwrap(),
+            ),
+            ("GZGA200001/GZGA200001", b"marker".to_vec()),
+        ] {
+            archive
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(&data).unwrap();
+        }
+        archive.finish().unwrap();
+        let entry = library.import_zip(&archive_path).unwrap();
+        assert_eq!(entry.display_name, "GZGA200001");
+        assert_eq!(entry.icon, Some(PathBuf::from("cartridge.png")));
+        fs::write(card.join("My Game.bmp"), b"bad bitmap").unwrap();
+        assert!(cartridge_artwork(&root, &exe).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gzga_zip_collection_imports_all_titles_without_launcher_or_markers() {
+        use std::io::Write;
+        for wrapper in ["", "Wrapper/Nested/"] {
+            let root = tmpdir("gzga_collection");
+            fs::create_dir_all(&root).unwrap();
+            let fixture = root.join("fixture.exe");
+            write_pe_importing(&fixture, &[]);
+            let pe = fs::read(fixture).unwrap();
+            let archive_path = root.join("Collection.zip");
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            for (name, data) in [
+                ("common/data.bin", b"shared".as_slice()),
+                ("Movies/trailer.wmv", b"external movie".as_slice()),
+                ("GZGA900013/Movies/own.wmv", b"game movie".as_slice()),
+                ("GZGA900013/autorun.exe", pe.as_slice()),
+                ("GZGA900013/helper.cab", b"not an installer".as_slice()),
+                ("GZGA900013/multiboot.hog", b"WART3.00".as_slice()),
+                ("gzga900049/bin/game.exe", pe.as_slice()),
+                ("gzga900049/data.bin", b"game2".as_slice()),
+            ] {
+                archive
+                    .start_file(
+                        format!("{wrapper}{name}"),
+                        zip::write::FileOptions::default(),
+                    )
+                    .unwrap();
+                archive.write_all(data).unwrap();
+            }
+            archive.finish().unwrap();
+            let mut lib = Library::open(root.join("library")).unwrap();
+            let entries = lib.import_zip_entries(&archive_path).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(lib.games().len(), 2);
+            assert!(lib.get("collection").is_none());
+            let names: Vec<_> = entries.iter().map(|e| e.display_name.as_str()).collect();
+            assert!(names.contains(&"Richard Burns Rally (april 2005)"));
+            assert!(names.contains(&"Hit & Myth (may 2005)"));
+            for entry in &entries {
+                assert!(is_gizmondo_game(entry, lib.root()));
+                assert!(!lib.is_demo_card(&entry.id));
+                assert!(entry.executable_path(lib.root()).is_file());
+                let extracted = entry.extracted_dir(lib.root());
+                assert!(!extracted.join("common").exists());
+                assert!(!extracted.join("Movies/trailer.wmv").exists());
+                if entry.id == "GZGA900013" {
+                    assert_eq!(
+                        fs::read(extracted.join("Movies/own.wmv")).unwrap(),
+                        b"game movie"
+                    );
+                }
+                let own = game_gizmondo_title_id(entry, lib.root()).unwrap();
+                let other = if own == "GZGA900013" {
+                    "gzga900049"
+                } else {
+                    "GZGA900013"
+                };
+                assert!(!extracted.join(other).exists());
+                assert!(!extracted.join("Wrapper").exists());
+                assert!(!extracted.join(&own).exists());
+                assert_eq!(entry.id, own);
+                assert_eq!(
+                    extracted,
+                    lib.root().join("games").join(&own).join("extracted")
+                );
+            }
+            lib.remove(&entries[0].id).unwrap();
+            assert!(entries[1].executable_path(lib.root()).is_file());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn gzga_collection_imports_games_with_unpaired_root_controls_or_foreign_exes() {
+        use std::io::Write;
+        for extra in ["autorun.exe", "MULTIBOOT.HOG", "Other/game.exe"] {
+            let root = tmpdir("gzga_not_collection");
+            fs::create_dir_all(&root).unwrap();
+            let fixture = root.join("fixture.exe");
+            write_pe_importing(&fixture, &[]);
+            let pe = fs::read(fixture).unwrap();
+            let archive_path = root.join("Mixed.zip");
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            for name in ["GZGA900013/autorun.exe", "GZGA900049/autorun.exe", extra] {
+                archive
+                    .start_file(name, zip::write::FileOptions::default())
+                    .unwrap();
+                archive.write_all(&pe).unwrap();
+            }
+            archive.finish().unwrap();
+            let mut lib = Library::open(root.join("library")).unwrap();
+            assert_eq!(lib.import_zip_entries(&archive_path).unwrap().len(), 2);
+            assert_eq!(lib.games().len(), 2);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    fn update_fixture(root: &Path, payload: &[u8]) -> PathBuf {
+        update_fixture_with_id(root, payload, "GZGA200016")
+    }
+
+    fn update_fixture_with_id(root: &Path, payload: &[u8], id: &str) -> PathBuf {
+        use std::io::Write;
+        let exe = root.join("fixture.exe");
+        write_pe_importing(&exe, &[]);
+        let pe = fs::read(exe).unwrap();
+        let zip = root.join("update.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        for (name, bytes) in [
+            (format!("{id}/autorun.exe"), pe.as_slice()),
+            (format!("{id}/data.bin"), payload),
+        ] {
+            archive
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        zip
+    }
+
+    #[test]
+    fn alternative_flash_survives_confirmed_reimport() {
+        let root = tmpdir("alternative_flash_update");
+        fs::create_dir_all(&root).unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let archive = update_fixture_with_id(&root, b"old", "GZGA800015");
+        let game = lib.import_zip(&archive).unwrap().clone();
+        let config = game
+            .gizmondo_flash_dir(lib.root())
+            .join("mygames/gzga200015 colors/config.cfg");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, b"compatible E3 config").unwrap();
+        let archive = update_fixture_with_id(&root, b"new", "GZGA800015");
+        let pending = lib.prepare_import(&archive).unwrap();
+        let updated = lib.apply_prepared_import(pending, true).unwrap();
+        assert_eq!(
+            updated[0].gizmondo_flash_dir(lib.root()),
+            game.gizmondo_flash_dir(lib.root())
+        );
+        assert_eq!(fs::read(config).unwrap(), b"compatible E3 config");
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"new"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepared_update_requires_confirmation_and_preserves_latest_names_settings_and_saves() {
+        let root = tmpdir("prepared_update");
+        fs::create_dir_all(&root).unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let old = update_fixture(&root, b"old");
+        let game = lib.import_zip(&old).unwrap().clone();
+        let save = game.save_dir(lib.root()).join("nested/progress.dat");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"progress").unwrap();
+        let flash = lib.root().join("flash/other-game.sav");
+        fs::create_dir_all(flash.parent().unwrap()).unwrap();
+        fs::write(&flash, b"other save").unwrap();
+        let new = update_fixture(&root, b"new");
+        let pending = lib.prepare_import(&new).unwrap();
+        assert_eq!(pending.updates().len(), 1);
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"old"
+        );
+        drop(pending);
+        assert_eq!(fs::read(&save).unwrap(), b"progress");
+        let pending = lib.prepare_import(&new).unwrap();
+        assert!(lib.apply_prepared_import(pending, false).is_err());
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"old"
+        );
+        let pending = lib.prepare_import(&new).unwrap();
+        lib.rename_game(&game.id, "My Chicane").unwrap();
+        lib.get_mut(&game.id).unwrap().settings.rotation = RotationPref::Cw90;
+        lib.save().unwrap();
+        let updated = lib.apply_prepared_import(pending, true).unwrap();
+        assert_eq!(updated[0].display_name, "My Chicane");
+        assert_eq!(updated[0].settings.rotation, RotationPref::Cw90);
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"new"
+        );
+        assert_eq!(fs::read(save).unwrap(), b"progress");
+        assert_eq!(fs::read(flash).unwrap(), b"other save");
+        assert_eq!(lib.games().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_new_import_refuses_an_unconfirmed_intervening_install() {
+        let root = tmpdir("prepared_race");
+        fs::create_dir_all(&root).unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let archive = update_fixture(&root, b"data");
+        let pending = lib.prepare_import(&archive).unwrap();
+        assert!(pending.updates().is_empty());
+        let game = lib.import_zip(&archive).unwrap().clone();
+        fs::write(
+            game.extracted_dir(lib.root()).join("data.bin"),
+            b"changed by another import",
+        )
+        .unwrap();
+        assert!(lib.apply_prepared_import(pending, true).is_err());
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"changed by another import"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_collection_updates_only_existing_game_and_imports_new_game() {
+        use std::io::Write;
+        let root = tmpdir("prepared_collection");
+        fs::create_dir_all(&root).unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let old = update_fixture(&root, b"old");
+        let old_game = lib.import_zip(&old).unwrap().clone();
+        let save = old_game.save_dir(lib.root()).join("save.dat");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"saved progress").unwrap();
+        let pe = fs::read(root.join("fixture.exe")).unwrap();
+        let archive_path = root.join("collection.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        for (name, bytes) in [
+            ("GZGA200016/autorun.exe", pe.as_slice()),
+            ("GZGA200016/data.bin", b"new".as_slice()),
+            ("GZGA200015/autorun.exe", pe.as_slice()),
+            ("GZGA200015/data.bin", b"colors".as_slice()),
+            ("Movies/trailer.wmv", b"external".as_slice()),
+        ] {
+            archive
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        let pending = lib.prepare_import(&archive_path).unwrap();
+        assert_eq!(pending.entries().len(), 2);
+        assert_eq!(pending.updates().len(), 1);
+        assert_eq!(pending.updates()[0].id, old_game.id);
+        lib.apply_prepared_import(pending, true).unwrap();
+        assert_eq!(lib.games().len(), 2);
+        assert_eq!(fs::read(&save).unwrap(), b"saved progress");
+        assert_eq!(
+            fs::read(old_game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"new"
+        );
+        for game in lib.games() {
+            assert!(!game.extracted_dir(lib.root()).join("Movies").exists());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_update_rolls_back_when_catalog_publish_fails() {
+        let root = tmpdir("prepared_update_rollback");
+        fs::create_dir_all(&root).unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let old = update_fixture(&root, b"old");
+        let game = lib.import_zip(&old).unwrap().clone();
+        let save = game.save_dir(lib.root()).join("progress.dat");
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, b"progress").unwrap();
+        let new = update_fixture(&root, b"new");
+        let pending = lib.prepare_import(&new).unwrap();
+        fs::remove_file(lib.root().join("library.json")).unwrap();
+        fs::create_dir(lib.root().join("library.json")).unwrap();
+        assert!(lib.apply_prepared_import(pending, true).is_err());
+        assert_eq!(
+            fs::read(game.extracted_dir(lib.root()).join("data.bin")).unwrap(),
+            b"old"
+        );
+        assert_eq!(fs::read(save).unwrap(), b"progress");
+        assert_eq!(lib.games().len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn single_directory_unwrapping_preserves_sdk_card_boundaries() {
+        use std::io::Write;
+        let root = tmpdir("sdk_boundary");
+        fs::create_dir_all(&root).unwrap();
+        let fixture = root.join("fixture.exe");
+        write_pe_importing(&fixture, &[]);
+        let pe = fs::read(fixture).unwrap();
+        let path = root.join("diagnostic.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (name, bytes) in [
+            ("Wrapper/GZVT999998/AUTORUN.EXE", pe.as_slice()),
+            ("Wrapper/GZVT999998/GZVT999998", b"mark".as_slice()),
+        ] {
+            archive
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let entry = lib.import_zip(&path).unwrap().clone();
+        assert_eq!(
+            entry.executable,
+            PathBuf::from("extracted/GZVT999998/AUTORUN.EXE")
+        );
+        assert!(entry
+            .extracted_dir(lib.root())
+            .join("GZVT999998/GZVT999998")
+            .is_file());
+        assert!(!entry.extracted_dir(lib.root()).join("Wrapper").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn serial_mount_alias_preserves_real_directories_and_flattened_files() {
+        let root = tmpdir("serial_mount");
+        let mut game = entry_with_install_dir(None);
+        game.id = "GZGA200099".into();
+        let extracted = game.extracted_dir(&root);
+        fs::create_dir_all(extracted.join("gzga200099")).unwrap();
+        fs::write(extracted.join("gzga200099/GZGA200099"), [1, 2, 3, 4]).unwrap();
+        for prefix in ["\\SD Card\\GZGA200099\\", "\\Storage Card\\gzga200099\\"] {
+            assert_eq!(
+                game.install_mount_dir(&root, prefix),
+                extracted.join("gzga200099")
+            );
+        }
+        // A marker file itself must not become a directory mount (Toy Golf).
+        fs::remove_dir_all(extracted.join("gzga200099")).unwrap();
+        fs::write(extracted.join("GZGA200099"), [1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            game.install_mount_dir(&root, "\\SD Card\\GZGA200099\\"),
+            extracted
+        );
+        assert_eq!(
+            game.install_mount_dir(&root, "\\Program Files\\GZGA200099\\"),
+            extracted
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn serial_file_next_to_executable_identifies_gizmondo() {
+        let root = tmpdir("serial_file");
+        let mut game = entry_with_install_dir(None);
+        game.id = "unknown".into();
+        game.source_cab = "unknown.zip".into();
+        game.executable = "extracted/Autorun.exe".into();
+        let exe = game.executable_path(&root);
+        write_pe_importing(&exe, &[]);
+        fs::write(exe.parent().unwrap().join("gzga800069"), b"serial").unwrap();
+        assert!(is_gizmondo_game(&game, &root));
+        assert_eq!(
+            game_gizmondo_title_id(&game, &root).as_deref(),
+            Some("GZGA800069")
+        );
+        fs::remove_file(exe.parent().unwrap().join("gzga800069")).unwrap();
+        fs::write(exe.parent().unwrap().join("GZGA800069.txt"), b"text").unwrap();
+        assert!(!is_gizmondo_game(&game, &root));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn empty_serial_directory_identifies_root_game_and_wrappers_are_removed() {
+        use std::io::Write;
+        let root = tmpdir("empty_serial");
+        fs::create_dir_all(&root).unwrap();
+        let fixture = root.join("fixture.exe");
+        write_pe_importing(&fixture, &[]);
+        let pe = fs::read(fixture).unwrap();
+        for serial in [Some("GZGA800069"), None] {
+            let archive_path = root.join("mon_jeu.zip");
+            let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            archive
+                .start_file(
+                    "Wrapper/Nested/Autorun.exe",
+                    zip::write::FileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(&pe).unwrap();
+            if let Some(serial) = serial {
+                archive
+                    .add_directory(
+                        format!("Wrapper/Nested/{serial}/"),
+                        zip::write::FileOptions::default(),
+                    )
+                    .unwrap();
+            }
+            archive.finish().unwrap();
+            let mut lib =
+                Library::open(root.join(if serial.is_some() { "giz" } else { "normal" })).unwrap();
+            let entry = lib.import_zip(&archive_path).unwrap().clone();
+            assert_eq!(entry.id, serial.unwrap_or("mon_jeu"));
+            assert_eq!(entry.executable, PathBuf::from("extracted/Autorun.exe"));
+            assert_eq!(is_gizmondo_game(&entry, lib.root()), serial.is_some());
+            assert!(!entry.extracted_dir(lib.root()).join("Wrapper").exists());
+            if serial.is_some() {
+                assert_eq!(
+                    game_gizmondo_title_id(&entry, lib.root()).as_deref(),
+                    serial
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn demo_split_creates_independent_game_trees_and_preserves_shared_resources() {
+        use std::io::Write;
+        let root = tmpdir("demo_split");
+        fs::create_dir_all(&root).unwrap();
+        let fixture = root.join("fixture.exe");
+        write_pe_importing(&fixture, &[]);
+        let pe = fs::read(fixture).unwrap();
+        let archive_path = root.join("Demo.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        for (name, data) in [
+            ("autorun.exe", pe.as_slice()),
+            ("multiboot.hog", b"WART3.00".as_slice()),
+            ("common/data.bin", b"shared".as_slice()),
+            ("GZGA200001/autorun.exe", pe.as_slice()),
+            ("GZGA200001/GZGA200001", b"marker".as_slice()),
+            ("Agaju/autorun.exe", pe.as_slice()),
+            ("Agaju/data.bin", b"game2".as_slice()),
+        ] {
+            archive
+                .start_file(name, zip::write::FileOptions::default())
+                .unwrap();
+            archive.write_all(data).unwrap();
+        }
+        archive.finish().unwrap();
+        let mut lib = Library::open(root.join("library")).unwrap();
+        let id = lib.import_zip(&archive_path).unwrap().id.clone();
+        assert!(lib.is_demo_card(&id));
+        let entries = lib.split_demo_card(&id).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(lib.get(&id).is_none());
+        for e in &entries {
+            assert!(e.executable_path(lib.root()).is_file());
+            assert!(e
+                .extracted_dir(lib.root())
+                .join("common/data.bin")
+                .is_file());
+            assert_eq!(e.executable, PathBuf::from("extracted/autorun.exe"));
+            let other = if e.id == "agaju" {
+                "GZGA200001"
+            } else {
+                "Agaju"
+            };
+            assert!(!e.extracted_dir(lib.root()).join(other).exists());
+        }
+        assert_ne!(entries[0].id, entries[1].id);
+        lib.remove(&entries[0].id).unwrap();
+        assert!(entries[1].executable_path(lib.root()).is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catalogue_upgrades_id_placeholders_but_preserves_custom_names_and_save_paths() {
+        let root = tmpdir("title_catalogue_migration");
+        let mut lib = Library::open(&root).unwrap();
+        let mut game = entry_with_install_dir(None);
+        game.id = "demo_chicane".into();
+        game.source_cab = "demo-card:Demo.zip".into();
+        game.executable = "extracted/GZGA200016/Autorun.exe".into();
+        game.display_name = "Gzga200016".into();
+        let exe = game.executable_path(&root);
+        write_pe_importing(&exe, &[]);
+        lib.library.games.push(game.clone());
+        lib.save().unwrap();
+        let mut loaded = Library::open(&root).unwrap();
+        let e = loaded.get("demo_chicane").unwrap();
+        assert_eq!(e.display_name, "Chicane");
+        assert_eq!(e.executable, game.executable);
+        assert_eq!(e.save_prefix, game.save_prefix);
+        loaded
+            .rename_game("demo_chicane", "My custom Chicane")
+            .unwrap();
+        let reloaded = Library::open(&root).unwrap();
+        assert_eq!(
+            reloaded.get("demo_chicane").unwrap().display_name,
+            "My custom Chicane"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn catalogue_corrects_old_variant_dates_without_renaming_custom_titles() {
+        let root = tmpdir("variant_date_migration");
+        let mut lib = Library::open(&root).unwrap();
+        for (id, old_name) in [
+            ("GZGA900069", "Catapult (may 2005)"),
+            ("GZGA800056", "Agaju (october 2005)"),
+        ] {
+            let mut entry = entry_with_install_dir(None);
+            entry.id = id.into();
+            entry.display_name = old_name.into();
+            entry.executable = "extracted/autorun.exe".into();
+            write_pe_importing(&entry.executable_path(&root), &[]);
+            lib.library.games.push(entry);
+        }
+        lib.save().unwrap();
+        let mut loaded = Library::open(&root).unwrap();
+        assert_eq!(
+            loaded.get("GZGA900069").unwrap().display_name,
+            "Catapult (august 2005)"
+        );
+        assert_eq!(
+            loaded.get("GZGA800056").unwrap().display_name,
+            "Agaju (august 2005)"
+        );
+        loaded.rename_game("GZGA800056", "My Agaju demo").unwrap();
+        assert_eq!(
+            Library::open(&root)
+                .unwrap()
+                .get("GZGA800056")
+                .unwrap()
+                .display_name,
+            "My Agaju demo"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generic_alt_suffix_mounts_assets_and_isolates_flash_without_a_catalogue_entry() {
+        let root = tmpdir("generic_alt_suffix");
+        let table: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../data/gizmondo-titles.json")).unwrap();
+        let mut ids: Vec<&str> = table
+            .keys()
+            .filter(|id| {
+                id.starts_with("GZGA7") || id.starts_with("GZGA8") || id.starts_with("GZGA9")
+            })
+            .map(String::as_str)
+            .collect();
+        assert_eq!(ids.len(), 11);
+        ids.extend(["GZGA900123", "GZGA600123"]);
+        for id in ids {
+            let original = format!("GZGA2{}", &id[5..]);
+            let mut game = entry_with_install_dir(None);
+            game.id = id.into();
+            game.display_name = "Custom title".into();
+            game.executable = "extracted/autorun.exe".into();
+            game.install_dirs = vec![format!("\\SD Card\\{id}\\")];
+            let extracted = game.extracted_dir(&root);
+            fs::create_dir_all(extracted.join(id)).unwrap();
+            fs::create_dir_all(extracted.join("data")).unwrap();
+            fs::write(extracted.join(id).join(&original), [1, 2, 3, 4]).unwrap();
+            fs::write(extracted.join("data/asset.bin"), b"assets").unwrap();
+            let mounts = game.install_mounts(&root);
+            for card in ["SD Card", "Storage Card"] {
+                let prefix = format!("\\{card}\\{original}\\");
+                let (_, target) = mounts.iter().find(|(p, _)| p == &prefix).unwrap();
+                assert_eq!(fs::read(target.join("data/asset.bin")).unwrap(), b"assets");
+                assert_eq!(mounts.iter().filter(|(p, _)| p == &prefix).count(), 1);
+            }
+            assert_eq!(
+                game.gizmondo_flash_dir(&root),
+                game.save_dir(&root).join("flash")
+            );
+            game.id = format!("legacy_{id}");
+            assert!(game
+                .install_mounts(&root)
+                .iter()
+                .any(|(p, _)| p == &format!("\\SD Card\\{original}\\")));
+            assert_eq!(
+                game.gizmondo_flash_dir(&root),
+                game.save_dir(&root).join("flash")
+            );
+        }
+        for id in [
+            "GZGA200049",
+            "GZGA270049",
+            "GZGA280045",
+            "GZGA90012",
+            "GZGA90012x",
+            "GZAP900049",
+            "GZGA999999",
+        ] {
+            assert_eq!(gizmondo_titles::original_card_id(id), None);
+        }
+        assert_eq!(
+            gizmondo_titles::original_card_id("gzga900049").as_deref(),
+            Some("GZGA200049")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn alternative_flash_disks_do_not_share_standard_configs_or_each_other() {
+        let root = tmpdir("alternative_flash_disks");
+        let mut game = entry_with_install_dir(None);
+        game.id = "GZGA200015".into();
+        let standard = game.gizmondo_flash_dir(&root);
+        assert_eq!(standard, root.join("flash"));
+        let config = Path::new("mygames/gzga200015 colors/config.cfg");
+        fs::create_dir_all(standard.join(config).parent().unwrap()).unwrap();
+        fs::write(standard.join(config), b"standard configuration").unwrap();
+        for id in ["GZGA800015", "GZGA900015", "GZGA800016", "GZGA900056"] {
+            game.id = id.into();
+            let isolated = game.gizmondo_flash_dir(&root);
+            assert_eq!(isolated, game.save_dir(&root).join("flash"));
+            assert!(!isolated.join(config).exists());
+            fs::create_dir_all(isolated.join(config).parent().unwrap()).unwrap();
+            fs::write(isolated.join(config), id.as_bytes()).unwrap();
+        }
+        game.id = "GZGA800015".into();
+        game.display_name = "My renamed demo".into();
+        assert_eq!(
+            fs::read(game.gizmondo_flash_dir(&root).join(config)).unwrap(),
+            b"GZGA800015"
+        );
+        game.id = "old_archive_id".into();
+        game.install_dirs = vec!["\\SD Card\\gzga800015\\".into()];
+        assert_eq!(
+            game.gizmondo_flash_dir(&root),
+            game.save_dir(&root).join("flash")
+        );
+        game.install_dirs = vec!["\\SD Card\\GZGA200015\\".into()];
+        assert_eq!(game.gizmondo_flash_dir(&root), standard);
+        game.id = "GZGA999999".into();
+        assert_eq!(game.gizmondo_flash_dir(&root), standard);
+        assert_eq!(
+            fs::read(standard.join(config)).unwrap(),
+            b"standard configuration"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn original_sdk_marker_aliases_preserve_alternative_identity_and_real_directories() {
+        let root = tmpdir("alt_original_marker_alias");
+        let mut game = entry_with_install_dir(None);
+        game.id = "GZGA800015".into();
+        game.executable = "extracted/Autorun.exe".into();
+        game.install_dirs = vec!["\\SD Card\\GZGA800015\\".into()];
+        let extracted = game.extracted_dir(&root);
+        fs::create_dir_all(&extracted).unwrap();
+        fs::write(extracted.join("GZGA200015"), [1, 2, 3, 4]).unwrap();
+        fs::create_dir_all(extracted.join("GZGA200099")).unwrap();
+        fs::write(extracted.join("GZGA200099/GZGA200099"), [1, 2, 3, 4]).unwrap();
+        fs::write(extracted.join("GZGA900015.txt"), b"not a marker").unwrap();
+        let mounts = game.install_mounts(&root);
+        assert!(mounts.contains(&("\\SD Card\\GZGA800015\\".into(), extracted.clone())));
+        for card in ["SD Card", "Storage Card"] {
+            assert!(mounts.contains(&(format!("\\{card}\\GZGA200015\\"), extracted.clone())));
+            assert!(mounts.contains(&(
+                format!("\\{card}\\GZGA200099\\"),
+                extracted.join("GZGA200099")
+            )));
+        }
+        assert_eq!(mounts.len(), 5);
+        assert_eq!(game.id, "GZGA800015");
+        game.executable = "extracted/bin/Autorun.exe".into();
+        game.install_dirs.push("\\SD Card\\GZGA200015\\".into());
+        fs::create_dir_all(extracted.join("bin")).unwrap();
+        fs::write(extracted.join("bin/GZGA200015"), [1, 2, 3, 4]).unwrap();
+        let nested = game.install_mounts(&root);
+        assert!(nested.contains(&("\\SD Card\\GZGA200015\\".into(), extracted.join("bin"))));
+        assert!(nested.contains(&("\\Storage Card\\GZGA200015\\".into(), extracted.join("bin"))));
+        assert!(nested.contains(&(
+            "\\SD Card\\GZGA200099\\".into(),
+            extracted.join("GZGA200099")
+        )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn demo_card_detection_requires_supported_sibling_pair() {
+        let root = tmpdir("demo_card_pair");
+        let launcher = root.join("autorun.exe");
+        write_stub_pe(&launcher, MACHINE_ARM, 0x0102);
+        let hog = root.join("multiboot.hog");
+        assert!(demo_card_launcher(&[launcher.clone()], &root).is_none());
+        fs::write(&hog, b"WART3.00").unwrap();
+        let other = root.join("Other/multiboot.hog");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"WART3.00").unwrap();
+        assert!(demo_card_launcher(&[launcher.clone(), other], &root).is_none());
+        assert_eq!(
+            demo_card_launcher(&[launcher.clone(), hog.clone()], &root),
+            Some(launcher.clone())
+        );
+        write_stub_pe(&launcher, MACHINE_X86, 0x0102);
+        assert!(demo_card_launcher(&[launcher.clone(), hog.clone()], &root).is_none());
+        write_stub_pe(&launcher, MACHINE_ARM, IMAGE_FILE_DLL | 0x0102);
+        assert!(demo_card_launcher(&[launcher, hog], &root).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     const MACHINE_ARM: u16 = 0x01c0;
@@ -2776,20 +5198,91 @@ mod tests {
         assert_eq!(found, vec![root.join("wwp-res.CAB")]);
     }
 
-    #[test]
-    fn gameloft_uno_defaults_to_wvga() {
-        assert_eq!(
-            guess_screen(Path::new("UNO.exe"), &[], Some("UNO"), Some("Gameloft")),
-            ScreenPref::Wvga
-        );
-    }
 
     #[test]
-    fn other_uno_games_keep_the_portrait_default() {
+    fn custom_patched_gizmondo_exes_and_zips_install_side_by_side_without_gzga_collision() {
+        use std::io::Write;
+        let root = tmpdir("custom_gizmondo_side_by_side");
+        fs::create_dir_all(&root).unwrap();
+
+        let make_patched_pe = |path: &Path, payload: &[u8]| {
+            write_pe_importing(path, &["coredll.dll"]);
+            let mut bytes = fs::read(path).unwrap();
+            let tag = b"Patched by AppyDroid ROM Patcher v5.3.1";
+            bytes[0x4E..0x4E + tag.len()].copy_from_slice(tag);
+            bytes.extend_from_slice(payload);
+            fs::write(path, bytes).unwrap();
+        };
+
+        let mut lib = Library::open(root.join("library")).unwrap();
+
+        // 1. Standalone custom-named patched .exe -> Gizmondo mode, landscape, isolated flash
+        let cart1 = root.join("SEGA_MultiCart_5in1.exe");
+        make_patched_pe(&cart1, b"CART_ONE_PAYLOAD");
+        let e1 = lib.import_exe(&cart1).unwrap().clone();
+        assert_eq!(e1.id, "sega_multicart_5in1");
+        assert_eq!(e1.display_name, "Sega Multicart 5in1");
+        assert!(is_gizmondo_game(&e1, lib.root()));
+        assert_eq!(e1.settings.screen, ScreenPref::Landscape);
         assert_eq!(
-            guess_screen(Path::new("UNO.exe"), &[], Some("UNO"), Some("Other")),
-            ScreenPref::Portrait
+            e1.gizmondo_flash_dir(lib.root()),
+            e1.save_dir(lib.root()).join("flash")
         );
+
+        // 2. Second different cart with the SAME filename -> auto-suffixed, never overwrites Cart 1
+        let cart2_dir = root.join("second");
+        fs::create_dir_all(&cart2_dir).unwrap();
+        let cart2 = cart2_dir.join("SEGA_MultiCart_5in1.exe");
+        make_patched_pe(&cart2, b"CART_TWO_DIFFERENT_PAYLOAD");
+        let e2 = lib.import_exe(&cart2).unwrap().clone();
+        assert_eq!(e2.id, "sega_multicart_5in1_2");
+        assert!(is_gizmondo_game(&e2, lib.root()));
+        assert_eq!(lib.games().len(), 2);
+
+        // 3. Retail GZGA200011 ZIP + Patched GZGA200011 ZIP coexist side-by-side!
+        let retail_exe = root.join("retail_sega.exe");
+        write_pe_importing(&retail_exe, &["coredll.dll"]);
+        let retail_zip = root.join("Sega_Classics_Retail.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&retail_zip).unwrap());
+            z.start_file("GZGA200011/SEGA.exe", zip::write::FileOptions::default())
+                .unwrap();
+            z.write_all(&fs::read(&retail_exe).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+        let retail = lib.import_zip(&retail_zip).unwrap().clone();
+        assert_eq!(retail.id, "GZGA200011");
+        assert_eq!(retail.display_name, "Sega Classics");
+
+        let custom_zip = root.join("Fighters_5in1.zip");
+        {
+            let mut z = zip::ZipWriter::new(fs::File::create(&custom_zip).unwrap());
+            z.start_file(
+                "GZGA200011/Fighters_5in1.exe",
+                zip::write::FileOptions::default(),
+            )
+            .unwrap();
+            z.write_all(&fs::read(&cart1).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+        let fighters = lib.import_zip(&custom_zip).unwrap().clone();
+        assert_eq!(fighters.id, "fighters_5in1");
+        assert_eq!(fighters.display_name, "Fighters 5in1");
+        assert!(is_gizmondo_game(&fighters, lib.root()));
+        assert_eq!(lib.games().len(), 4);
+        assert!(lib.get("GZGA200011").is_some());
+
+        // Re-opening must preserve custom display names
+        let reopened = Library::open(root.join("library")).unwrap();
+        assert_eq!(
+            reopened.get("fighters_5in1").unwrap().display_name,
+            "Fighters 5in1"
+        );
+        assert_eq!(
+            reopened.get("GZGA200011").unwrap().display_name,
+            "Sega Classics"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2803,4 +5296,172 @@ mod tests {
             ScreenPref::Hpc
         );
     }
+}
+
+impl LauncherConfig {
+    /// One fix per call: used at launch and for explicit Eiffel-mode refresh only.
+    pub fn simulated_gps_position(&self) -> Option<(f64, f64)> {
+        if !self.gps_fixed_enabled {
+            return None;
+        }
+        if !self.gps_fixed_random {
+            return Some((self.gps_fixed_latitude, self.gps_fixed_longitude));
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Some(eiffel_position(seed))
+    }
+}
+
+fn eiffel_position(mut seed: u64) -> (f64, f64) {
+    fn unit(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = *seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+    let radius = 800.0 * unit(&mut seed).sqrt();
+    let bearing = std::f64::consts::TAU * unit(&mut seed);
+    let angular = radius / 6_371_000.0;
+    let lat = 48.8584_f64.to_radians();
+    let lon = 2.2945_f64.to_radians();
+    let target_lat = (lat.sin() * angular.cos() + lat.cos() * angular.sin() * bearing.cos()).asin();
+    let target_lon = lon
+        + (bearing.sin() * angular.sin() * lat.cos())
+            .atan2(angular.cos() - lat.sin() * target_lat.sin());
+    (target_lat.to_degrees(), target_lon.to_degrees())
+}
+
+#[cfg(test)]
+mod simulated_gps_tests {
+    use super::*;
+    #[test]
+    fn eiffel_fixes_stay_inside_800_metres_and_manual_values_survive() {
+        for seed in 0..1000 {
+            let (lat, lon) = eiffel_position(seed);
+            let dlat = (lat - 48.8584).to_radians();
+            let dlon = (lon - 2.2945).to_radians();
+            let a = (dlat / 2.).sin().powi(2)
+                + lat.to_radians().cos()
+                    * 48.8584_f64.to_radians().cos()
+                    * (dlon / 2.).sin().powi(2);
+            assert!(2. * 6_371_000. * a.sqrt().asin() <= 800.0001);
+        }
+        let mut c = LauncherConfig::default();
+        assert!(c.simulated_gps_position().is_none());
+        c.gps_fixed_enabled = true;
+        c.gps_fixed_latitude = 12.;
+        c.gps_fixed_longitude = 34.;
+        assert_eq!(c.simulated_gps_position(), Some((12., 34.)));
+    }
+}
+
+/// Use a real label BMP beside the game binary. Reject oversized inputs before decoding.
+fn cartridge_artwork(game_dir: &Path, exe: &Path) -> Option<PathBuf> {
+    // CoPilot can select a bootstrap EXE above its GZAP application folder,
+    // or an EXE below the card BMP. Search only that install's ancestors and
+    // a unique immediate GZAP folder; never borrow art from another app card.
+    let extracted = game_dir.join("extracted");
+    let mut directories = vec![exe.parent()?.to_path_buf()];
+    if exe.starts_with(&extracted) {
+        let mut parent = exe.parent()?;
+        while parent != extracted {
+            parent = parent.parent()?;
+            directories.push(parent.to_path_buf());
+        }
+    }
+    let mut candidates = Vec::new();
+    for directory in directories {
+        let mut card_dirs = Vec::new();
+        let mut bitmaps = Vec::new();
+        for entry in fs::read_dir(&directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_uppercase();
+            if path.is_dir() && name.starts_with("GZAP") && is_gizmondo_title_id(&name) {
+                card_dirs.push(path);
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("bmp"))
+            {
+                bitmaps.push(path);
+            }
+        }
+        bitmaps.sort();
+        candidates.extend(bitmaps);
+        if card_dirs.len() == 1 {
+            let mut card_bitmaps: Vec<_> = fs::read_dir(&card_dirs[0])
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("bmp"))
+                })
+                .collect();
+            card_bitmaps.sort();
+            candidates.extend(card_bitmaps);
+        }
+    }
+    for path in candidates {
+        if fs::metadata(&path).ok()?.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() < 26 || &bytes[..2] != b"BM" {
+            continue;
+        }
+        let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?).unsigned_abs();
+        let height = i32::from_le_bytes(bytes[22..26].try_into().ok()?).unsigned_abs();
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            continue;
+        }
+        let Ok(image) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Bmp) else {
+            continue;
+        };
+        if image
+            .save_with_format(game_dir.join("cartridge.png"), image::ImageFormat::Png)
+            .is_err()
+        {
+            continue;
+        }
+        return Some(PathBuf::from("cartridge.png"));
+    }
+    None
+}
+
+fn import_tree_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn visit(root: &Path, depth: usize, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        if depth > 32 {
+            return Ok(());
+        }
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                visit(&item.path(), depth + 1, files)?;
+            } else if kind.is_file() {
+                files.push(item.path());
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    visit(root, 0, &mut files)?;
+    files.sort();
+    Ok(files)
 }

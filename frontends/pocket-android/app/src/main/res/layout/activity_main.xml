@@ -9,7 +9,7 @@
     <com.google.android.material.appbar.AppBarLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:fitsSystemWindows="true"
+        android:fitsSystemWindows="false"
         android:theme="@style/ThemeOverlay.PocketHLE.AppBar">
 
         <androidx.appcompat.widget.Toolbar
@@ -19,6 +19,7 @@
             android:background="?attr/colorPrimary"
             app:popupTheme="@style/ThemeOverlay.AppCompat.Light"
             app:title="@string/app_name" />
+        <com.google.android.material.tabs.TabLayout android:id="@+id/platform_tabs" android:layout_width="match_parent" android:layout_height="48dp" app:tabMode="fixed"/>
     </com.google.android.material.appbar.AppBarLayout>
 
     <FrameLayout
@@ -46,6 +47,7 @@
             android:visibility="gone" />
     </FrameLayout>
 
+    <!-- Updated FAB with the new lighter grey tint and white icon -->
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/fab_import"
         android:layout_width="wrap_content"
@@ -53,6 +55,8 @@
         android:layout_gravity="bottom|end"
         android:layout_margin="16dp"
         android:contentDescription="@string/import_cab"
+        app:backgroundTint="@color/fab_light_grey"
+        app:tint="#FFFFFF"
         app:srcCompat="@drawable/ic_add" />
 
 </androidx.coordinatorlayout.widget.CoordinatorLayout>

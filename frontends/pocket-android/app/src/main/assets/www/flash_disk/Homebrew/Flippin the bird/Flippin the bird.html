@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Flippin' the Bird</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <style>
+        body, html {
+            margin: 0; padding: 0; width: 100%; height: 100%;
+            background: #131314; overflow: hidden; font-family: 'Courier New', Courier, monospace;
+            user-select: none; -webkit-user-select: none;
+        }
+        canvas {
+            display: block;
+            width: 100vw; height: 100vh;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+        }
+    </style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // Target native 4:3 hardware scale
+    const V_WIDTH = 320;
+    const V_HEIGHT = 240;
+
+    function resize() {
+        canvas.width = V_WIDTH;
+        canvas.height = V_HEIGHT;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // Game Assets (Image and Audio mapping)
+    const bgImg = new Image(); bgImg.src = 'assets/background.png';
+    const duckUp = new Image(); duckUp.src = 'assets/duck_up.png';
+    const duckDown = new Image(); duckDown.src = 'assets/duck_down.png';
+    const birdUp = new Image(); birdUp.src = 'assets/bird_up.png';
+    const birdDown = new Image(); birdDown.src = 'assets/bird_down.png';
+
+    // New Ground Enemies
+    const farmerLeft = new Image(); farmerLeft.src = 'assets/farmer_left.png';
+    const farmerRight = new Image(); farmerRight.src = 'assets/farmer_right.png';
+
+    // Background / Game Audio
+    const menuMusic = new Audio('assets/mainmenu.mp3');
+    menuMusic.loop = true;
+
+    // Sound pool for shuffle
+    const gameTracks = [
+        'assets/1.mp3', 'assets/2.mp3', 'assets/3.mp3', 'assets/4.mp3'
+    ];
+    let currentGameTrack = null;
+
+    // Game State Variables
+    let gameState = 'START';
+    let score = 0;
+    let flipsLeft = 3;
+
+    // Floaty player physics & boundaries
+    const player = {
+        x: 50,
+        y: 100,
+        width: 24,
+        height: 18,
+        vy: 0,
+        gravity: 0.05,   // Halved to prevent dropping like a brick
+        flap: -1.6,      // Adjusted to balance the lighter gravity
+        airResistance: 0.99
+    };
+
+    // Seamless panoramic scrolling metrics
+    let bgX = 0;
+    const bgSpeed = 0.8;
+
+    // Entities
+    let enemies = [];
+    let farmers = [];
+    let playerBullets = [];
+    let enemyBullets = [];
+    let particles = [];
+
+    let enemyTimer = 0;
+    let farmerTimer = 0;
+
+    // Universal input support (Keys support both computer and Gizmondo binds)
+    const keys = {};
+    window.addEventListener('keydown', (e) => {
+        keys[e.key] = true;
+
+        if (e.key === 'Enter' || e.key === ' ' || e.key === 'r' || e.key === 'R') {
+            try {
+                if (gameState === 'START') {
+                    stopAllAudio();
+                    playRandomGameTrack();
+                    resetGame();
+                    gameState = 'PLAY';
+                } else if (gameState === 'PLAY') {
+                    player.vy = player.flap;
+                } else if (gameState === 'GAME_OVER') {
+                    stopAllAudio();
+                    menuMusic.play().catch(err => console.log("Audio trigger blocked:", err));
+                    gameState = 'START';
+                }
+            } catch(err) { console.log("Audio block error:", err) }
+        }
+        if (e.key === 'PageUp' || e.key === 'ArrowRight' || e.key === 'Shift') {
+            if (gameState === 'PLAY') {
+                shootBullet();
+            }
+        }
+    });
+    window.addEventListener('keyup', (e) => { keys[e.key] = false; });
+
+    window.addEventListener('click', () => {
+        if (gameState === 'START' && menuMusic.paused) {
+            menuMusic.play().catch(err => console.log("Init Audio error:", err));
+        }
+    });
+
+    function playRandomGameTrack() {
+        const randomIndex = Math.floor(Math.random() * gameTracks.length);
+        currentGameTrack = new Audio(gameTracks[randomIndex]);
+        currentGameTrack.loop = true;
+        currentGameTrack.play().catch(err => console.log("Game audio loop exception:", err));
+    }
+
+    function stopAllAudio() {
+        try {
+            menuMusic.pause();
+            menuMusic.currentTime = 0;
+            if (currentGameTrack) {
+                currentGameTrack.pause();
+                currentGameTrack.currentTime = 0;
+                currentGameTrack = null;
+            }
+        } catch(e) { console.log(e); }
+    }
+
+    function resetGame() {
+        score = 0;
+        flipsLeft = 3;
+        player.y = 100;
+        player.vy = 0;
+        enemies = [];
+        farmers = [];
+        playerBullets = [];
+        enemyBullets = [];
+        particles = [];
+        enemyTimer = 0;
+        farmerTimer = 0;
+    }
+
+    function shootBullet() {
+        playerBullets.push({
+            x: player.x + player.width + 2,
+            y: player.y + player.height / 2,
+            vx: 4.5,
+            size: 3
+        });
+        createParticles(player.x + player.width, player.y + player.height / 2, '#ffffff', 4);
+    }
+
+    function spawnEnemy() {
+    enemies.push({
+        x: V_WIDTH + 15,
+        y: Math.random() * (V_HEIGHT - 85) + 15, // Keep bugs slightly higher to avoid farmers
+        baseY: 0,
+        oscillationRange: Math.random() * 15 + 10,
+        oscillationSpeed: Math.random() * 0.03 + 0.02,
+        angle: Math.random() * Math.PI,
+        width: 20,
+        height: 14,
+        vx: -(Math.random() * 0.6 + 0.7),
+        flapTimer: 0,
+        wingUp: false
+    });
+    enemies[enemies.length-1].baseY = enemies[enemies.length-1].y;
+}
+
+function spawnFarmer() {
+        if (farmers.length < 1) {
+            farmers.push({
+                x: V_WIDTH + 20,
+                y: V_HEIGHT - 38, // Ground level offset
+                width: 24,
+                height: 34,
+                shootCooldown: Math.random() * 160 + 80 // Doubled initial shot delay
+            });
+        }
+    }
+
+    function createParticles(x, y, color, count) {
+        for (let i = 0; i < count; i++) {
+            particles.push({
+                x, y, color,
+                vx: (Math.random() - 0.5) * 2.5,
+                vy: (Math.random() - 0.5) * 2.5,
+                life: Math.random() * 14 + 8
+            });
+        }
+    }
+
+    function checkCollision(r1, r2) {
+        return r1.x < r2.x + r2.width &&
+               r1.x + r1.width > r2.x &&
+               r1.y < r2.y + r2.height &&
+               r1.y + r1.height > r2.y;
+    }
+
+    // --- Core Simulation Tick ---
+    function update() {
+        if (gameState === 'PLAY') {
+            // Background moving logic
+            bgX -= bgSpeed;
+            if (bgX <= -V_WIDTH) bgX = 0;
+
+            // Floaty physics simulation
+            player.vy += player.gravity;
+            player.vy *= player.airResistance;
+            player.y += player.vy;
+
+            // Boundary limit collision behaviors
+            if (player.y < 0) {
+                player.y = 0;
+                player.vy = 0.5;
+            }
+
+            // Ground Hit Penalty
+            if (player.y + player.height >= V_HEIGHT) {
+                createParticles(player.x + 12, player.y + 18, '#ff0000', 15);
+                flipsLeft--;
+
+                if (flipsLeft <= 0) {
+                    gameState = 'GAME_OVER';
+                    stopAllAudio();
+                } else {
+                    // Respawn safely in the air if lives remain
+                    player.y = 50;
+                    player.vy = 0;
+                }
+            }
+
+            // Player Bullets progress
+            playerBullets.forEach((bullet, index) => {
+                bullet.x += bullet.vx;
+                if (bullet.x > V_WIDTH) playerBullets.splice(index, 1);
+            });
+
+            // Enemy Bullets progress (Now supports angled trajectories via vy)
+            enemyBullets.forEach((bullet, index) => {
+                bullet.x += bullet.vx;
+                bullet.y += bullet.vy || 0;
+
+                // Remove if off-screen (left, top, or bottom)
+                if (bullet.x < -10 || bullet.y < -10 || bullet.y > V_HEIGHT + 10) {
+                    enemyBullets.splice(index, 1);
+                    return;
+                }
+
+                const hitbox = { x: bullet.x - 1, y: bullet.y - 1, width: 3, height: 3 };
+                if (checkCollision(player, hitbox)) {
+                    enemyBullets.splice(index, 1);
+                    createParticles(player.x + 8, player.y + 8, '#ff4444', 8);
+                    flipsLeft--;
+                    if (flipsLeft <= 0) {
+                        gameState = 'GAME_OVER';
+                        stopAllAudio();
+                    }
+                }
+            });
+
+            // Spawner & Enemy updates (Flying Bugs)
+            enemyTimer++;
+            if (enemyTimer > 110) {
+                spawnEnemy();
+                enemyTimer = 0;
+            }
+
+            enemies.forEach((enemy, index) => {
+            enemy.x += enemy.vx;
+
+            // Natural rise and drop animation loop
+            enemy.angle += enemy.oscillationSpeed;
+            enemy.y = enemy.baseY + Math.sin(enemy.angle) * (enemy.oscillationRange / 2);
+
+            enemy.flapTimer++;
+            if (enemy.flapTimer > 10) {
+                enemy.wingUp = !enemy.wingUp;
+                enemy.flapTimer = 0;
+            }
+
+            if (enemy.x + enemy.width < -25) {
+                enemies.splice(index, 1);
+            }
+
+            playerBullets.forEach((bullet, bIndex) => {
+                    const bHitbox = { x: bullet.x, y: bullet.y, width: bullet.size, height: bullet.size };
+                    if (checkCollision(enemy, bHitbox)) {
+                        createParticles(enemy.x + 7, enemy.y + 7, '#ff3300', 8);
+                        enemies.splice(index, 1);
+                        playerBullets.splice(bIndex, 1);
+                        score += 10;
+                    }
+                });
+
+                if (checkCollision(player, enemy)) {
+                    createParticles(enemy.x + 7, enemy.y + 7, '#ff0000', 12);
+                    enemies.splice(index, 1);
+                    flipsLeft--;
+                    if (flipsLeft <= 0) { gameState = 'GAME_OVER'; stopAllAudio(); }
+                }
+            });
+
+            // Spawner & Farmer updates (Ground Troops)
+            farmerTimer++;
+            if (farmerTimer > 350) {
+                spawnFarmer();
+                farmerTimer = 0;
+            }
+
+            farmers.forEach((farmer, index) => {
+                // Farmers move exactly with the ground parallax
+                farmer.x -= bgSpeed;
+                farmer.shootCooldown--;
+
+                // Aimed Shooting Logic
+                if (farmer.shootCooldown <= 0) {
+                    // Calculate angle to player duck
+                    let dx = (player.x + player.width / 2) - (farmer.x + farmer.width / 2);
+                    let dy = (player.y + player.height / 2) - (farmer.y + 10); // Aim from upper body/gun height
+                    let distance = Math.sqrt(dx * dx + dy * dy);
+
+                    let bulletSpeed = 2.2;
+
+                    enemyBullets.push({
+                        x: farmer.x + farmer.width / 2,
+                        y: farmer.y + 10,
+                        vx: (dx / distance) * bulletSpeed,
+                        vy: (dy / distance) * bulletSpeed
+                    });
+
+                    farmer.shootCooldown = Math.random() * 280 + 180; // Doubled time between subsequent shots
+                }
+
+                // Remove if they scroll completely off-screen to the left
+                if (farmer.x + farmer.width < -20) {
+                    farmers.splice(index, 1);
+                }
+
+                // Hit logic: Player bullets vs Farmers
+                playerBullets.forEach((bullet, bIndex) => {
+                    const bHitbox = { x: bullet.x, y: bullet.y, width: bullet.size, height: bullet.size };
+                    if (checkCollision(farmer, bHitbox)) {
+                        createParticles(farmer.x + 12, farmer.y + 12, '#aa5500', 12);
+                        farmers.splice(index, 1);
+                        playerBullets.splice(bIndex, 1);
+                        score += 25; // Farmers are worth more!
+                    }
+                });
+
+                // Direct collision (if you fly too low!)
+                if (checkCollision(player, farmer)) {
+                    createParticles(farmer.x + 10, farmer.y + 10, '#ff0000', 12);
+                    farmers.splice(index, 1);
+                    flipsLeft--;
+                    if (flipsLeft <= 0) { gameState = 'GAME_OVER'; stopAllAudio(); }
+                }
+            });
+
+            // Update particle trails
+            particles.forEach((p, index) => {
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life--;
+                if (p.life <= 0) particles.splice(index, 1);
+            });
+        }
+    }
+
+    // --- Render Loop ---
+    function draw() {
+        ctx.clearRect(0, 0, V_WIDTH, V_HEIGHT);
+
+        // 1. Horizontal Parallax Double-Tiling Backdrops
+        ctx.drawImage(bgImg, bgX, 0, V_WIDTH, V_HEIGHT);
+        ctx.drawImage(bgImg, bgX + V_WIDTH, 0, V_WIDTH, V_HEIGHT);
+
+        if (gameState === 'START') {
+            ctx.fillStyle = 'rgba(19, 19, 20, 0.85)';
+            ctx.fillRect(15, 15, V_WIDTH - 30, V_HEIGHT - 30);
+
+            ctx.fillStyle = '#ff9900';
+            ctx.font = 'bold 16px "Courier New"';
+            ctx.textAlign = 'center';
+            ctx.fillText("FLIPPIN' THE BIRD", V_WIDTH / 2, 55);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '8px "Courier New"';
+            ctx.fillText("Dodge the flying bugs & angry farmers!", V_WIDTH / 2, 85);
+
+            ctx.fillStyle = '#999999';
+            ctx.fillText("BINDINGS: [PLAY] Flap & Jump, [>>] Shoot", V_WIDTH / 2, 115);
+            ctx.fillText("Watch out for aimed shotgun blasts!", V_WIDTH / 2, 130);
+
+            ctx.fillStyle = '#ff9900';
+            ctx.font = 'bold 10px "Courier New"';
+            ctx.fillText("PRESS PLAY / ENTER TO START", V_WIDTH / 2, 165);
+
+            ctx.drawImage(duckDown, V_WIDTH / 2 - 12, 185, 24, 18);
+
+            if (menuMusic.paused) {
+                ctx.fillStyle = '#555555';
+                ctx.font = '7px "Courier New"';
+                ctx.fillText("( Tap or press button once to play music )", V_WIDTH / 2, 215);
+            }
+
+        } else if (gameState === 'PLAY') {
+            // Particles
+            particles.forEach((p) => {
+                ctx.fillStyle = p.color;
+                ctx.globalAlpha = p.life / 15;
+                ctx.fillRect(p.x, p.y, 2, 2);
+            });
+            ctx.globalAlpha = 1.0;
+
+            // Game bullets
+        ctx.fillStyle = '#ffff00';
+        playerBullets.forEach(b => ctx.fillRect(b.x, b.y, b.size, b.size));
+
+        ctx.fillStyle = '#ff0000'; // Make farmer bullets bright red
+        enemyBullets.forEach(b => ctx.fillRect(b.x, b.y, 2, 2));
+
+        // Render Farmers (Ground Troops)
+        farmers.forEach(farmer => {
+                // Check horizontal position relative to the player to determine facing direction
+                const activeFarmer = (farmer.x > player.x) ? farmerLeft : farmerRight;
+                ctx.drawImage(activeFarmer, farmer.x, farmer.y, farmer.width, farmer.height);
+            });
+
+            // Render Flying Enemies
+            enemies.forEach(enemy => {
+                const sprite = enemy.wingUp ? birdUp : birdDown;
+                ctx.drawImage(sprite, enemy.x, enemy.y, enemy.width, enemy.height);
+            });
+
+            // Player Duck
+            const activeSprite = (player.vy < 0) ? duckUp : duckDown;
+            ctx.imageSmoothingEnabled = true;
+
+            let drawW = player.width;
+            let drawH = player.height;
+            if (player.vy < 0) {
+                drawW = player.width * 1.25;
+            }
+            ctx.drawImage(activeSprite, player.x, player.y, drawW, drawH);
+
+            // Dashboard overlay
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 9px "Courier New"';
+            ctx.textAlign = 'left';
+            ctx.fillText("FLIPS LEFT: " + flipsLeft, 12, 18);
+
+            ctx.textAlign = 'right';
+            ctx.fillText("SCORE: " + score, V_WIDTH - 12, 18);
+
+        } else if (gameState === 'GAME_OVER') {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+            ctx.fillRect(0, 0, V_WIDTH, V_HEIGHT);
+
+            ctx.fillStyle = '#ff3333';
+            ctx.font = 'bold 18px "Courier New"';
+            ctx.textAlign = 'center';
+            ctx.fillText("OUT OF FLIPS", V_WIDTH / 2, 75);
+
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '9px "Courier New"';
+            ctx.fillText("You have no more flips left to give!", V_WIDTH / 2, 105);
+            ctx.fillText("Final score: " + score, V_WIDTH / 2, 125);
+
+            ctx.fillStyle = '#ff9900';
+            ctx.font = 'bold 10px "Courier New"';
+            ctx.fillText("Press PLAY / ENTER to try again", V_WIDTH / 2, 165);
+        }
+    }
+
+    // --- Native Event Loop Interface ---
+    function gameLoop() {
+        update();
+        draw();
+        requestAnimationFrame(gameLoop);
+    }
+
+    // Monitor asset load sequence and run
+    let loadedCount = 0;
+    function checkLoad() {
+        loadedCount++;
+        if (loadedCount === 7) { // 7 Images required now
+            menuMusic.play().catch(err => console.log("Init mainmenu music waiting for key gesture."));
+            requestAnimationFrame(gameLoop);
+        }
+    }
+
+    bgImg.onload = checkLoad;
+    duckUp.onload = checkLoad;
+    duckDown.onload = checkLoad;
+    birdUp.onload = checkLoad;
+    birdDown.onload = checkLoad;
+    farmerLeft.onload = checkLoad;
+    farmerRight.onload = checkLoad;
+
+</script>
+</body>
+</html>

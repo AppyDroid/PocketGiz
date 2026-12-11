@@ -1,0 +1,102 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            /* Changed to transparent so the Android camera and native #131314 background show through */
+            background-color: transparent !important;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+        }
+
+#gizmondo-screen {
+            width: 320px;
+            height: 240px;
+            position: relative;
+            transform-origin: center center;
+            background-color: transparent !important;
+
+            /* THE MAGIC TRICK: Casts a solid charcoal border infinitely outward to hide the camera bleed */
+            box-shadow: 0 0 0 4000px #131314;
+
+            overflow: hidden;
+        }
+
+        /* Forces the boot logo to cover the screen and stay on top */
+        #boot-logo {
+            width: 100%;
+            height: 100%;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 9999;
+            background-color: #131314 !important;
+        }
+    </style>
+</head>
+<body>
+
+<div id="gizmondo-screen">
+    <!-- Boot Logo -->
+    <img id="boot-logo" src="bootloader.gif" alt="Booting..." />
+</div>
+
+<!-- 1. Screen Scaling Logic -->
+<script>
+    function fitScreen() {
+        const scale = Math.min(window.innerWidth / 320, window.innerHeight / 240);
+        document.getElementById('gizmondo-screen').style.transform = `scale(${scale})`;
+    }
+    window.addEventListener('resize', fitScreen);
+    fitScreen();
+</script>
+
+<!-- 2. Fetch Polyfill: Routes local file:// requests through XHR to bypass Chromium blocks -->
+<script>
+    const originalFetch = window.fetch;
+    window.fetch = function(url, options) {
+        if (typeof url === 'string' && url.startsWith('http')) {
+            return originalFetch(url, options);
+        }
+
+        return new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', url);
+            xhr.responseType = 'text';
+            xhr.onload = () => {
+                resolve({
+                    ok: true,
+                    status: 200,
+                    text: () => Promise.resolve(xhr.responseText),
+                    json: () => Promise.resolve(JSON.parse(xhr.responseText))
+                });
+            };
+            xhr.onerror = () => reject(new TypeError('Local XHR fetch failed'));
+            xhr.send(null);
+        });
+    };
+</script>
+
+<!-- 3. Load the Parser -->
+<script src="parser.js"></script>
+
+<!-- 4. Boot Transition Timer -->
+<script>
+    setTimeout(() => {
+        const bootLogo = document.getElementById('boot-logo');
+        if (bootLogo) {
+            bootLogo.style.display = 'none';
+        }
+    }, 3500);
+</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 //! UTF-8 JSON strings — that keeps the FFI surface small and removes
 //! any need for shared Kotlin/Rust data classes.
 //!
-//! Exposed methods (all on `com.pockethle.app.NativeBridge`):
+//! Exposed methods (all on `com.appydroid.pocketgiz.NativeBridge`):
 //!
 //! * `banner()` — sanity string showing the loaded version.
 //! * `listGames(libraryRoot)` — JSON array of [`pocket_library::GameEntry`].
@@ -24,13 +24,18 @@
 //!   and lets the user quit cleanly via Back. See [`runner`] for
 //!   the implementation rationale.
 
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "android_link.rs"]
-mod android_link_tests;
+mod bluetooth;
+mod camera;
+mod colors_trace;
+mod gps;
+mod internet;
 mod managed_game;
+mod power;
 mod runner;
+mod unimplemented_log;
+mod vibration;
 
+use anyhow::Context;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -40,13 +45,13 @@ use jni::JNIEnv;
 
 use pocket_core::kernel::InputEvent;
 use pocket_core::Emulator;
-use pocket_library::{CpuBackendPref, GameEntry, GameSettings, Library};
+use pocket_library::{GameEntry, GameSettings, Library};
 use serde::Serialize;
 
 use crate::runner::{InputCommand, Session};
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_banner<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_banner<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
@@ -56,7 +61,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_banner<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_MainActivity_banner<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_MainActivity_banner<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
@@ -68,7 +73,7 @@ pub extern "system" fn Java_com_pockethle_app_MainActivity_banner<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_listGames<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_listGames<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -90,7 +95,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_listGames<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_importCab<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_importCab<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -117,7 +122,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_importCab<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_importZip<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_importZip<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -144,7 +149,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_importZip<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_importRar<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_importRar<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -171,7 +176,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_importRar<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_importExe<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_importExe<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -198,7 +203,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_importExe<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_removeGame<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_removeGame<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -225,7 +230,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_removeGame<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_readConfig<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_readConfig<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -246,7 +251,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_readConfig<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_writeConfig<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_writeConfig<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -275,7 +280,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_writeConfig<'local>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_readGameSettings<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_readGameSettings<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -304,7 +309,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_readGameSettings<'loc
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_writeGameSettings<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_writeGameSettings<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -337,7 +342,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_writeGameSettings<'lo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_runGame<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_runGame<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
@@ -386,16 +391,7 @@ fn run_game(root: &Path, id: &str) -> RunOutcomeJson {
         ];
         let exe = entry.launch_path(root);
         summary_lines.push(format!("Executable: {}", exe.display()));
-        let mut emu = match entry.settings.cpu_backend {
-            CpuBackendPref::Stub => Emulator::with_stub_cpu(),
-            CpuBackendPref::Unicorn => match build_unicorn() {
-                Ok(emu) => emu,
-                Err(e) => {
-                    summary_lines.push(format!("Unicorn unavailable, falling back to stub: {e}"));
-                    Emulator::with_stub_cpu()
-                }
-            },
-        };
+        let mut emu = build_unicorn().context("Unicorn unavailable")?;
         emu.set_halt_on_unimplemented(entry.settings.halt_on_unimplemented);
         emu.max_slices = entry.settings.max_slices;
         emu.instruction_budget_per_slice = entry.settings.instructions_per_slice;
@@ -538,7 +534,7 @@ fn init_logger() {
     ONCE.call_once(|| {
         android_logger::init_once(
             android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
+                .with_max_level(log::LevelFilter::Trace)
                 .with_tag("PocketHLE"),
         );
     });
@@ -580,13 +576,37 @@ const INPUT_KIND_POINTER_UP: jint = 3;
 const INPUT_KIND_POINTER_MOVE: jint = 4;
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeStartGame<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeStartGame<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     library_root: JString<'local>,
     id: JString<'local>,
 ) -> jlong {
     init_logger();
+    if let Err(e) = bluetooth::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android Bluetooth bridge: {e}");
+        return 0;
+    }
+    if let Err(e) = internet::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android HTTP bridge: {e}");
+        return 0;
+    }
+    if let Err(e) = vibration::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android vibration bridge: {e}");
+        return 0;
+    }
+    if let Err(e) = power::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android battery bridge: {e}");
+        return 0;
+    }
+    if let Err(e) = gps::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android GPS bridge: {e}");
+        return 0;
+    }
+    if let Err(e) = camera::install(&mut env, &_class) {
+        log::error!("Cannot initialize Android camera bridge: {e}");
+        return 0;
+    }
     let root = match jstring_to_path(&mut env, library_root) {
         Some(p) => p,
         None => {
@@ -611,7 +631,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeStartGame<'loca
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativePollFrame<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativePollFrame<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -655,7 +675,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativePollFrame<'loca
 /// opened its `waveOut` device yet. Kotlin needs this to size its
 /// `AudioTrack` before it starts pulling samples.
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeAudioFormat<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeAudioFormat<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -670,7 +690,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeAudioFormat<'lo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativePollAudio<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativePollAudio<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -698,7 +718,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativePollAudio<'loca
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeIsRunning<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeIsRunning<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -710,7 +730,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeIsRunning<'loca
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeSendInput<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeSendInput<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -746,7 +766,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeSendInput<'loca
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeRequestStop<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeRequestStop<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -757,7 +777,7 @@ pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeRequestStop<'lo
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_pockethle_app_NativeBridge_nativeFinishGame<'local>(
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_nativeFinishGame<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jlong,
@@ -801,5 +821,109 @@ mod tests {
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_renameGame<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    root: JString<'local>,
+    id: JString<'local>,
+    name: JString<'local>,
+) -> jstring {
+    let result = (|| -> anyhow::Result<()> {
+        let root =
+            jstring_to_path(&mut env, root).ok_or_else(|| anyhow::anyhow!("missing root"))?;
+        let id: String = env.get_string(&id)?.into();
+        let name: String = env.get_string(&name)?.into();
+        Library::open(root)?.rename_game(&id, &name)?;
+        Ok(())
+    })();
+    new_jstring(
+        &env,
+        match result {
+            Ok(()) => "{\"ok\":true}".into(),
+            Err(e) => error_json(&e.to_string()),
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_isGizmondoGame<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    root: JString<'local>,
+    id: JString<'local>,
+) -> jni::sys::jboolean {
+    let result = (|| -> anyhow::Result<bool> {
+        let root =
+            jstring_to_path(&mut env, root).ok_or_else(|| anyhow::anyhow!("missing root"))?;
+        let id: String = env.get_string(&id)?.into();
+        let lib = Library::open(&root)?;
+        Ok(lib
+            .games()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| pocket_library::is_gizmondo_game(e, &root))
+            .unwrap_or(false))
+    })();
+    u8::from(result.unwrap_or(false))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_upscaleXbrz<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    rgba: jni::objects::JByteArray<'local>,
+    width: jint,
+    height: jint,
+) -> jbyteArray {
+    if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+        return std::ptr::null_mut();
+    }
+    let Ok(bytes) = env.convert_byte_array(rgba) else {
+        return std::ptr::null_mut();
+    };
+    if bytes.len() != width as usize * height as usize * 4 {
+        return std::ptr::null_mut();
+    }
+    let scaled = xbrz::scale_rgba(&bytes, width as usize, height as usize, 3);
+    env.byte_array_from_slice(&scaled)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Reuse the desktop's analyzer; never run the executable to inspect metadata.
+#[no_mangle]
+pub extern "system" fn Java_com_appydroid_pocketgiz_NativeBridge_analyzeGame<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    library_root: JString<'local>,
+    game_id: JString<'local>,
+) -> jstring {
+    init_logger();
+    let root = match jstring_to_path(&mut env, library_root) {
+        Some(p) => p,
+        None => return new_jstring(&env, error_json("missing library root")),
+    };
+    let id = match env.get_string(&game_id) {
+        Ok(s) => s.to_string_lossy().into_owned(),
+        Err(_) => return new_jstring(&env, error_json("missing game id")),
+    };
+    let result = (|| -> anyhow::Result<String> {
+        let lib = Library::open(&root)?;
+        let game = lib
+            .games()
+            .iter()
+            .find(|game| game.id == id)
+            .ok_or_else(|| anyhow::anyhow!("game not found: {id}"))?;
+        Ok(serde_json::to_string(&pocket_library::analyze_game(
+            game, &root,
+        ))?)
+    })();
+    match result {
+        Ok(json) => new_jstring(&env, json),
+        Err(error) => new_jstring(&env, error_json(&format!("analyzeGame: {error:#}"))),
     }
 }

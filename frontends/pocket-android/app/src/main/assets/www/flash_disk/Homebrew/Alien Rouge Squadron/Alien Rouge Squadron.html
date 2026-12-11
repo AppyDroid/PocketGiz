@@ -1,0 +1,454 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=640, height=480, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Alien Rouge Squadron</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #000;
+            color: #fff;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 100vw;
+            height: 100vh;
+            font-family: 'Courier New', Courier, monospace;
+        }
+        canvas {
+            width: 100%;
+            height: 100%;
+            max-width: 640px;
+            max-height: 480px;
+            background-color: #050510;
+            image-rendering: pixelated;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas" width="640" height="480"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+
+    // --- 8-BIT AUDIO SYNTHESIS ---
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    const actx = new AudioContext();
+
+    function playSound(type) {
+        if (actx.state === 'suspended') actx.resume();
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        osc.connect(gain);
+        gain.connect(actx.destination);
+
+        const now = actx.currentTime;
+        if (type === 'shoot') {
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(880, now);
+            osc.frequency.exponentialRampToValueAtTime(110, now + 0.1);
+            gain.gain.setValueAtTime(0.05, now);
+            gain.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
+            osc.start(now);
+            osc.stop(now + 0.1);
+        } else if (type === 'boom') {
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(100, now);
+            osc.frequency.exponentialRampToValueAtTime(10, now + 0.3);
+            gain.gain.setValueAtTime(0.1, now);
+            gain.gain.exponentialRampToValueAtTime(0.01, now + 0.3);
+            osc.start(now);
+            osc.stop(now + 0.3);
+        }
+    }
+
+    // --- GAME STATE ---
+    let state = 'START';
+    let prevState = 'START';
+    let score = 0;
+    let lives = 3;
+    let level = 1;
+    let lastTime = 0;
+    let gridOffset = 0;
+    let infoScroll = 0;
+
+    // --- INFO MENU TEXT CONTENT ---
+    const infoText = [
+        "POCKETGIZ HOMEBREW LAUNCHER",
+        "===========================",
+        "",
+        "Welcome to the AppyDroid Homebrew environment.",
+        "This demo game (Alien Rouge Squadron) was built",
+        "to showcase what's to come",
+        "Built in HTML5 Electron for PocketGiz.",
+        "",
+        "ADDING GAMES COMING SOON!:",
+        "Game installs will be handled through the GTshell soon.",
+        "",
+        "FUTURE UPDATES:",
+        "An 'Import Homebrew' (.ZIP) function will be",
+        "integrated directly into the Android UI soon,",
+        "allowing you to install community games",
+        "with a single tap.",
+        "",
+        "Thank you for supporting the preservation and",
+        "evolution of the Gizmondo ecosystem!",
+        "",
+        "- AppyDroid Development"
+    ];
+
+    // --- INPUT ---
+    const keys = { left: false, right: false, up: false, down: false, shoot: false, shootPressed: false };
+
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft') keys.left = true;
+        if (e.key === 'ArrowRight') keys.right = true;
+        if (e.key === 'ArrowUp') keys.up = true;
+        if (e.key === 'ArrowDown') keys.down = true;
+
+        // Catch all secondary Android Virtual Keys mapped via NativeBridge
+        // This triggers the info menu on Stop / Soft Keys
+        const infoKeys = ['F1', 'F2', 'F3', 'F4', 'Escape', 'Tab', 'Unidentified', 'i'];
+        if (infoKeys.includes(e.key)) {
+            if (state !== 'INFO') {
+                prevState = state;
+                state = 'INFO';
+                infoScroll = 0;
+            }
+            e.preventDefault();
+        }
+
+        if (e.key === 'Enter') {
+            keys.shoot = true;
+            if (state === 'INFO') {
+                state = prevState; // Resume previous state
+                keys.shootPressed = true;
+            } else if (state === 'START' || state === 'GAMEOVER') {
+                initGame();
+                state = 'PLAYING';
+                keys.shootPressed = true;
+            }
+        }
+    });
+
+    window.addEventListener('keyup', (e) => {
+        if (e.key === 'ArrowLeft') keys.left = false;
+        if (e.key === 'ArrowRight') keys.right = false;
+        if (e.key === 'ArrowUp') keys.up = false;
+        if (e.key === 'ArrowDown') keys.down = false;
+        if (e.key === 'Enter') {
+            keys.shoot = false;
+            keys.shootPressed = false;
+        }
+    });
+
+    // --- ENTITIES ---
+    const player = { x: 304, y: 420, w: 32, h: 24, speed: 240, cooldown: 0, invulnerableTimer: 0 };
+    let playerBullets = [];
+    let enemies = [];
+    let enemyBullets = [];
+    let enemyDirection = 1;
+    let enemySpeed = 40;
+
+    function initGame() {
+        score = 0;
+        lives = 3;
+        level = 1;
+        player.x = 304;
+        player.invulnerableTimer = 0;
+        playerBullets = [];
+        enemyBullets = [];
+        spawnEnemies();
+    }
+
+    function spawnEnemies() {
+        enemies = [];
+        enemyDirection = 1;
+        enemySpeed = 30 + (level * 15);
+        for (let row = 0; row < 4; row++) {
+            for (let col = 0; col < 8; col++) {
+                enemies.push({ x: 40 + col * 60, y: 60 + row * 40, w: 28, h: 20 });
+            }
+        }
+    }
+
+    function update(dt) {
+        gridOffset = (gridOffset + 20 * dt) % 40;
+
+        // --- PAUSE MENU SCROLL LOGIC ---
+        if (state === 'INFO') {
+            if (keys.up) infoScroll -= 300 * dt;
+            if (keys.down) infoScroll += 300 * dt;
+            if (infoScroll < 0) infoScroll = 0;
+
+            let maxScroll = Math.max(0, (infoText.length * 24) - 260);
+            if (infoScroll > maxScroll) infoScroll = maxScroll;
+            return; // Halt game loop logic while modal is open
+        }
+
+        if (state !== 'PLAYING') return;
+
+        if (keys.left) player.x -= player.speed * dt;
+        if (keys.right) player.x += player.speed * dt;
+        if (player.x < 0) player.x = 0;
+        if (player.x > canvas.width - player.w) player.x = canvas.width - player.w;
+
+        player.cooldown -= dt;
+        if (keys.shoot && !keys.shootPressed && player.cooldown <= 0) {
+            playerBullets.push({ x: player.x + player.w / 2 - 2, y: player.y, w: 4, h: 16, speed: 500 });
+            playSound('shoot');
+            player.cooldown = 0.3;
+            keys.shootPressed = true;
+        }
+
+        if (player.invulnerableTimer > 0) player.invulnerableTimer -= dt;
+
+        playerBullets.forEach(b => b.y -= b.speed * dt);
+        playerBullets = playerBullets.filter(b => b.y > 0);
+
+        enemyBullets.forEach(b => b.y += b.speed * dt);
+        enemyBullets = enemyBullets.filter(b => b.y < canvas.height);
+
+        let hitEdge = false;
+        enemies.forEach(e => {
+            e.x += enemySpeed * enemyDirection * dt;
+            if (e.x <= 0 || e.x + e.w >= canvas.width) hitEdge = true;
+
+            const fireChance = (0.05 + (level * 0.05));
+            if (Math.random() < fireChance * dt) {
+                enemyBullets.push({ x: e.x + e.w / 2 - 2, y: e.y + e.h, w: 4, h: 12, speed: 150 + (level * 20) });
+            }
+        });
+
+        if (hitEdge) {
+            enemyDirection *= -1;
+            enemies.forEach(e => {
+                e.x += enemySpeed * enemyDirection * dt;
+                e.y += 15;
+            });
+            enemySpeed += 5;
+        }
+
+        playerBullets.forEach((pb, pIndex) => {
+            enemies.forEach((en, eIndex) => {
+                if (pb.x < en.x + en.w && pb.x + pb.w > en.x && pb.y < en.y + en.h && pb.y + pb.h > en.y) {
+                    enemies.splice(eIndex, 1);
+                    playerBullets.splice(pIndex, 1);
+                    playSound('boom');
+                    score += (10 * level);
+                }
+            });
+        });
+
+        if (player.invulnerableTimer <= 0) {
+            enemyBullets.forEach((eb, eIndex) => {
+                if (eb.x < player.x + player.w && eb.x + eb.w > player.x && eb.y < player.y + player.h && eb.y + eb.h > player.y) {
+                    enemyBullets.splice(eIndex, 1);
+                    playSound('boom');
+                    lives -= 1;
+                    if (lives <= 0) {
+                        state = 'GAMEOVER';
+                    } else {
+                        player.invulnerableTimer = 2.0;
+                    }
+                }
+            });
+        }
+
+        if (enemies.length === 0) {
+            level++;
+            spawnEnemies();
+        }
+
+        enemies.forEach(e => {
+            if (e.y + e.h >= player.y) state = 'GAMEOVER';
+        });
+    }
+
+    // --- DRAWING FUNCTIONS ---
+    function drawGrid() {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(0, 255, 255, 0.1)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < canvas.width; i += 40) {
+            ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, canvas.height); ctx.stroke();
+        }
+        for (let i = gridOffset - 40; i < canvas.height; i += 40) {
+            ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(canvas.width, i); ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    function drawGlowVector(x, y, pathFunc, color) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.shadowBlur = 12;
+        ctx.shadowColor = color;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        pathFunc(ctx);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.globalAlpha = 0.2;
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.restore();
+    }
+
+function drawInfoMenu() {
+        // Add this line to clear any glowing text shadows left over from the Start screen
+        ctx.shadowBlur = 0;
+
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.shadowBlur = 15;
+        ctx.shadowColor = '#00ffff';
+        ctx.strokeStyle = '#00ffff';
+        ctx.lineWidth = 3;
+        ctx.strokeRect(40, 40, 560, 400);
+        ctx.shadowBlur = 0;
+
+        ctx.fillStyle = '#ff0055';
+        ctx.font = 'bold 24px Courier New';
+        ctx.textAlign = 'center';
+        ctx.fillText('HOMEBREW SYSTEM INFO', 320, 80);
+
+        ctx.fillStyle = '#00ffff';
+        ctx.font = '16px Courier New';
+        ctx.fillText('Press ACTION (A) to close / Use D-Pad to scroll', 320, 110);
+
+        ctx.strokeStyle = '#ff0055';
+        ctx.beginPath(); ctx.moveTo(60, 125); ctx.lineTo(580, 125); ctx.stroke();
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(60, 140, 520, 280);
+        ctx.clip();
+
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'left';
+        ctx.font = '16px Courier New';
+
+        infoText.forEach((line, index) => {
+            ctx.fillText(line, 70, 160 + (index * 24) - infoScroll);
+        });
+
+        ctx.restore();
+    }
+
+    function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawGrid();
+
+        let drawState = state === 'INFO' ? prevState : state;
+
+        if (drawState === 'START') {
+            ctx.shadowBlur = 15;
+            ctx.shadowColor = '#00ffff';
+            ctx.fillStyle = '#00ffff';
+            ctx.font = 'bold 36px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText('ALIEN ROUGE SQUADRON', 320, 160);
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = '#aaa';
+            ctx.font = '16px Courier New';
+            ctx.fillText('A Demo Homebrew Game by AppyDroid Development', 320, 210);
+            ctx.fillText('Demonstrating the Homebrew Launcher architecture.', 320, 240);
+
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = '#00ffff';
+            ctx.fillStyle = '#00ffff';
+            ctx.font = 'bold 18px Courier New';
+            ctx.fillText('Press STOP or SOFT KEYS for Info Menu', 320, 280);
+
+            ctx.shadowColor = '#ff0055';
+            ctx.fillStyle = '#ff0055';
+            ctx.font = 'bold 22px Courier New';
+            if (Math.floor(Date.now() / 500) % 2 === 0) {
+                ctx.fillText('Press ACTION (A) to Start', 320, 340);
+            }
+        }
+        else if (drawState === 'GAMEOVER') {
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = '#ff0055';
+            ctx.fillStyle = '#ff0055';
+            ctx.font = 'bold 40px Courier New';
+            ctx.textAlign = 'center';
+            ctx.fillText('GAME OVER', 320, 200);
+
+            ctx.shadowBlur = 0;
+            ctx.fillStyle = '#fff';
+            ctx.font = '22px Courier New';
+            ctx.fillText(`Final Score: ${score}   Level: ${level}`, 320, 250);
+            ctx.fillText('Press ACTION (A) to Restart', 320, 310);
+        }
+
+        if (drawState === 'PLAYING' || drawState === 'GAMEOVER') {
+            if (player.invulnerableTimer <= 0 || Math.floor(Date.now() / 150) % 2 === 0) {
+                drawGlowVector(player.x + player.w / 2, player.y + player.h / 2, (c) => {
+                    c.moveTo(0, -12);
+                    c.lineTo(16, 12);
+                    c.lineTo(0, 4);
+                    c.lineTo(-16, 12);
+                }, '#00ffff');
+            }
+
+            enemies.forEach(e => {
+                drawGlowVector(e.x + e.w / 2, e.y + e.h / 2, (c) => {
+                    c.moveTo(0, 10);
+                    c.lineTo(14, -4);
+                    c.lineTo(8, -10);
+                    c.lineTo(-8, -10);
+                    c.lineTo(-14, -4);
+                }, '#ff0055');
+            });
+
+            ctx.shadowBlur = 10;
+            ctx.shadowColor = '#00ffff';
+            ctx.fillStyle = '#ffffff';
+            playerBullets.forEach(b => ctx.fillRect(b.x, b.y, b.w, b.h));
+
+            ctx.shadowColor = '#ffcc00';
+            ctx.fillStyle = '#ffcc00';
+            enemyBullets.forEach(b => ctx.fillRect(b.x, b.y, b.w, b.h));
+            ctx.shadowBlur = 0;
+
+            ctx.fillStyle = '#00ffff';
+            ctx.font = 'bold 18px Courier New';
+            ctx.textAlign = 'left';
+            ctx.fillText(`SCORE: ${score}`, 20, 30);
+            ctx.textAlign = 'center';
+            ctx.fillText(`LEVEL: ${level}`, 320, 30);
+            ctx.textAlign = 'right';
+            ctx.fillText(`LIVES: ${lives}`, 620, 30);
+        }
+
+        // Overlay Info Menu last
+        if (state === 'INFO') {
+            drawInfoMenu();
+        }
+    }
+
+    function loop(timestamp) {
+        let dt = (timestamp - lastTime) / 1000;
+        if (dt > 0.1) dt = 0.1;
+        lastTime = timestamp;
+
+        update(dt);
+        draw();
+        requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>
