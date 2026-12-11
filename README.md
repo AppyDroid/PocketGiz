@@ -42,7 +42,7 @@ Compared to upstream PocketHLE, PocketGiz adds an Android-tailored interface, sh
 * **WebView GTShell Interface (`frontends/pocket-android/app/src/main/assets/www/`):**
   * Custom `parser.js` shell engine recreating the classic Gizmondo TAT menu workflow with selectable skin sets (`Blue Steel`, `Contrasto`, `Green Aluminia`, `Red Steel`, `Redhot Iron`, and `Violet Steel`).
   * Integrated Homebrew browser and launcher (`flash_disk/Homebrew`) alongside standard game library management.
-  * Smart Adds media, trailer, and update notification system.
+  * Smart Adds media, trailer, and update notification system are still in development, in it's place for now is a Gist powered community notifications board.
 * **Game Patcher Utility & Compatibility Fixes:**
   * Companion **PocketGiz Patcher** utility (available on the [PocketGiz website](https://sites.google.com/view/pocketgiz/home)) and documented game patches (`PATCH-NOTES.txt`, `patch-files.txt`) to address retail binary quirks, save paths, and hardware checks across Gizmondo titles.
 * **Overhauled Android Frontend & Controls (`com.appydroid.pocketgiz`):**
@@ -111,6 +111,11 @@ Compiled `.so` native libraries (`jniLibs/`) and release signing keys are exclud
    bash tools/build-android-apk.sh
    ```
    Or open `frontends/pocket-android` directly in Android Studio, let Gradle sync, and build a debug or release APK/AAB.
+
+   #warning!! 
+   Configuration: The Android frontend has been configured to propery align for Google play policy verification, and 16kb paging compatable and android sdk level 36.
+   The project ouputs to packagename space com.appydroid.pocketgiz, Configure this if you wish to build your own App, Since this is already available on Google play your android device will likely reject the install as the Sign key
+   is registered to this package name already. the result will Android OS Will prompt you to install from the legitmate source on google playstore. https://play.google.com/store/apps/details?id=com.appydroid.pocketgiz
 
 ### Desktop & CLI (Linux / Windows)
 
