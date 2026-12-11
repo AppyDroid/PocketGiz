@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 </p>
 
 <p align="center">
-  An Android-focused Gizmondo and Windows CE emulator featuring a custom WebView <strong>GTShell</strong> frontend, forked from <a href="https://github.com/j92580498-max/PocketHLE">PocketHLE</a>.
+  An Android Gizmondo and Windows CE emulator featuring a reconstructed WebView <strong>GTShell</strong> experience, built on top of the <a href="https://github.com/j92580498-max/PocketHLE">PocketHLE</a> emulation core.
 </p>
 
 <p align="center">
@@ -24,40 +24,51 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 </p>
 
 <p align="center">
-  <strong>Visit the <a href="https://sites.google.com/view/pocketgiz/home">PocketGiz website</a> for the Game Patcher utility, setup guides, and releases, or join the Reddit community for compatibility reports and homebrew discussion.</strong>
+  <strong>Visit the <a href="https://sites.google.com/view/pocketgiz/home">PocketGiz website</a> for the Game Patcher utility, setup guides, and releases, or join the <a href="https://www.reddit.com/r/PocketGiz/">Reddit community</a> for compatibility reports and homebrew discussion.</strong>
 </p>
 
 ---
 
 > [!NOTE]
-> **PocketGiz** is an Android-first fork of [PocketHLE](https://github.com/j92580498-max/PocketHLE). It targets native ARM Windows CE / Gizmondo executables and `.CAB` archives using high-level emulation (HLE) paired with a custom Android launcher and WebView GTShell interface. Compatibility, performance, and input behavior vary by title and device.
+> **PocketGiz** is an Android-first fork of [PocketHLE](https://github.com/j92580498-max/PocketHLE). It combines PocketHLE's high-level Windows CE / ARM emulation engine with a custom Android frontend, hardware bridges, homebrew ecosystem, and a standalone WebView **GTShell** launcher. Compatibility, performance, and input behavior vary by title and device.
 
 > [!WARNING]
-> PocketGiz is developed for preservation, research, and educational purposes. It does not include copyrighted Microsoft system files, Gizmondo firmware, or retail game assets. Use only legally obtained game copies and homebrew.
+> PocketGiz is developed for preservation, research, and educational purposes. It does not include copyrighted Microsoft system files, Gizmondo ROM/firmware dumps, or retail game assets. Use only legally obtained game copies and homebrew.
 
-## What's New in PocketGiz
+## Project Identity: Core vs. Frontend
 
-Compared to upstream PocketHLE, PocketGiz adds an Android-tailored interface, shell layer, and compatibility tooling:
+PocketGiz separates low-level game execution from the handheld user experience:
 
-* **WebView GTShell Interface (`frontends/pocket-android/app/src/main/assets/www/`):**
-  * Custom `parser.js` shell engine recreating the classic Gizmondo TAT menu workflow with selectable skin sets (`Blue Steel`, `Contrasto`, `Green Aluminia`, `Red Steel`, `Redhot Iron`, and `Violet Steel`).
-  * Integrated Homebrew browser and launcher (`flash_disk/Homebrew`) alongside standard game library management.
-  * Smart Adds media, trailer, and update notification system are still in development, in it's place for now is a Gist powered community notifications board.
-* **Game Patcher Utility & Compatibility Fixes:**
-  * Companion **PocketGiz Patcher** utility (available on the [PocketGiz website](https://sites.google.com/view/pocketgiz/home)) and documented game patches (`PATCH-NOTES.txt`, `patch-files.txt`) to address retail binary quirks, save paths, and hardware checks across Gizmondo titles.
-* **Overhauled Android Frontend & Controls (`com.appydroid.pocketgiz`):**
-  * Portrait library with SD card tiles, custom cover artwork, game renaming, and global/per-game configuration screens.
-  * Tunable on-screen D-pad (`TouchDpad.kt`), customizable button mappings (`ControlTuning.kt`, `InputBindings.kt`), full Gizmondo function keys, and external Bluetooth/USB gamepad support.
-  * Android host implementations for Bluetooth/RFCOMM, Camera, GPS, Internet/GPRS, Battery status, and Vibration.
-* **Graphics & Audio Pipeline:**
-  * OpenGL ES reconstruction and SMAA post-processing shaders (`assets/shaders/`).
-  * Dedicated Android audio resampling (`AudioResampler.kt`) for smoother playback across mobile hardware.
-* **Core & JNI Adjustments:**
-  * Updated Android JNI bridge (`frontends/pocket-android-jni`) and targeted compatibility updates across `pocket-cpu`, `pocket-gles`, `pocket-kernel`, `pocket-library`, and `pocket-winceapi`.
+1. **What PocketGiz Is:** An Android Gizmondo emulator offering both a modern portrait game library and a standalone, skinnable **GTShell** frontend modeled after the original Gizmondo operating environment.
+2. **What AppyDroid Built:** The `com.appydroid.pocketgiz` Android frontend, Kotlin `NativeBridge` hardware integrations, the JavaScript/TAT **GTShell** reconstruction (`parser.js`), the HTML5/ZIP Homebrew ecosystem, OpenGL ES post-processing shaders, and the companion **PocketGiz Patcher** utility.
+3. **What It Inherits:** The upstream [PocketHLE](https://github.com/j92580498-max/PocketHLE) Rust workspace (`pocket-core`, `pocket-cpu`, `pocket-kernel`, `pocket-winceapi`, `pocket-gles`, `pocket-cab`, `pocket-pe`, and `pocket-library`) responsible for ARM/Unicorn execution and Windows CE API high-level emulation.
 
 ## Architecture
 
-Instead of full low-level hardware virtualization, PocketGiz loads native ARM Windows CE / Gizmondo executables, executes guest instructions via the Unicorn Engine backend, and intercepts Windows CE system calls in Rust:
+### PocketGiz Android & GTShell Stack
+
+Unlike the desktop CLI and `egui` frontends, PocketGiz layers a WebView shell and Android hardware host bridges over the Rust JNI runtime:
+
+```
++-------------------------------------------------------------------+
+|                         GTShell WebView                           |
+|   HTML · CSS · parser.js · TAT XML · GIF · BMP · Gizmondo Fonts   |
++---------------------------------+---------------------------------+
+                                  |  JavaScript <-> Kotlin IPC
++---------------------------------v---------------------------------+
+|                       Native Android Bridge                       |
+|   Kotlin · NativeBridge · VFS · Camera · GPS · Bluetooth · Audio  |
++---------------------------------+---------------------------------+
+                                  |  JNI Boundary
++---------------------------------v---------------------------------+
+|                        Emulation Backend                          |
+|      Rust · Unicorn ARM · Windows CE HLE APIs · OpenGL ES         |
++-------------------------------------------------------------------+
+```
+
+For a technical breakdown of how `parser.js`, TAT XML layouts, `.lang` tables, and `flash_disk` / `flash_disk2` assets interact, see **[docs/GTSHELL-ARCHITECTURE.md](docs/GTSHELL-ARCHITECTURE.md)**.
+
+### Core Emulation Engine (Inherited from PocketHLE)
 
 ```
 +----------------+    +----------------+    +------------------------+
@@ -94,37 +105,65 @@ Instead of full low-level hardware virtualization, PocketGiz loads native ARM Wi
           +---------------+         +----------------+
 ```
 
+## Implementation Fidelity: Native HLE vs. Reconstructed vs. Simulated
+
+Because PocketGiz pairs binary game emulation with a reconstructed shell, different subsystems operate at different abstraction levels:
+
+| Subsystem | Implementation Mode | How It Works in PocketGiz |
+| :--- | :--- | :--- |
+| **Retail Games & `.CAB` Apps** | **Native ARM + WinCE HLE** | Guest ARM binaries execute via Unicorn Engine with Rust HLE thunks for `coredll`, `aygshell`, `gx`, `ddraw`, `gles`, and audio. |
+| **GPS, Camera, BT, Vibration & Net** | **Native Android Bridge** | Guest API calls and shell utilities route through Kotlin host services (`GpsHost`, `CameraHost`, `BluetoothHost`, `RfcommHost`, `VibrationHost`, `InternetHost`). |
+| **GTShell Menus & Skin Engine** | **Reconstructed (JS + TAT)** | Driven by `parser.js` using authentic TAT XML layouts, `.lang` strings, fonts, and GIF/BMP artwork rather than executing Windows CE's proprietary shell binary. |
+| **Messaging (SMS / MMS / Email)** | **Simulated Shell UI** | Recreates the original Gizmondo inbox/outbox/compose workflow and local `.sms` storage inside GTShell without binding to Android's carrier SMS stack. |
+| **Homebrew Games & Apps** | **HTML5 / WebView Runtime** | Installed from `.zip` packages into `flash_disk/Homebrew/` and launched directly inside the shell container via `homebrew.json` metadata. |
+| **Smart Adds** | **Reconstructed + Remote Feed** | Uses original TAT Smart Adds assets paired with a lightweight JSON feed architecture for release notes, trailers, and community updates. |
+
+## What's New in PocketGiz
+
+* **Reconstructed WebView GTShell (`frontends/pocket-android/app/src/main/assets/www/`):**
+  * Custom `parser.js` shell engine supporting six selectable TAT skin themes (`Blue Steel`, `Contrasto`, `Green Aluminia`, `Red Steel`, `Redhot Iron`, and `Violet Steel`) with multi-language `.lang` files and original Gizmondo fonts (`ENER*.TTF`, `GizmondoFont.ttf`).
+  * Built-in web browser (`browser.html`) and GPS utilities (`whereami.html`, `findnearest.html`).
+* **Homebrew Manager & HTML5 Launcher (`flash_disk/Homebrew/`):**
+  * Supports importing `.zip` homebrew packages, managing installed titles via the on-device Homebrew Manager, and launching self-contained HTML5 titles (`<Title>/<Title>.html` + `.bmp` icon + `assets/`) registered in `homebrew.json`.
+* **Smart Adds Update & Media System:**
+  * Replaces the defunct Gizmondo ad network with an opt-in, Gist-compatible remote JSON feed system (`mySmartAdds/`) to deliver emulator update alerts, trailers, and homebrew highlights.
+* **Game Patcher Utility & Compatibility Fixes:**
+  * Companion **PocketGiz Patcher** tool (available on the [PocketGiz website](https://sites.google.com/view/pocketgiz/home)) alongside documented binary patches (`PATCH-NOTES.txt`, `patch-files.txt`) for retail save paths, hardware checks, and startup quirks.
+* **Android Launcher, Controls & Shaders (`com.appydroid.pocketgiz`):**
+  * Portrait game library with SD card tiles, cover artwork, rename support, and global/per-game settings.
+  * Tunable on-screen D-pad (`TouchDpad.kt`), customizable button mappings (`ControlTuning.kt`, `InputBindings.kt`), full Gizmondo function keys, and external gamepad support.
+  * OpenGL ES reconstruction and SMAA post-processing shaders (`assets/shaders/`) plus Android audio resampling (`AudioResampler.kt`).
+
 ## Building from Source
 
-### Android (Primary Target)
+### Android
 
-Compiled `.so` native libraries (`jniLibs/`) and release signing keys are excluded from version control. Follow [docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md) for prerequisite versions (JDK 17, Rust 1.90+, Android SDK 35, and NDK r28c):
+Prebuilt native `.so` libraries (`jniLibs/`) and release signing keystores are excluded from version control. See **[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md)** for full environment prerequisites (JDK 17, Rust 1.90+, Android SDK 35, and NDK r28c).
 
-1. **Compile the Rust JNI libraries (`arm64-v8a` and `armeabi-v7a`):**
+1. **Build the native Rust JNI libraries (`arm64-v8a` and `armeabi-v7a`):**
    ```bash
    bash tools/build-android-native.sh 4
    ```
-   This builds `libpockethle_jni.so` and places it into `frontends/pocket-android/app/src/main/jniLibs/`.
+   This compiles `libpockethle_jni.so` into `frontends/pocket-android/app/src/main/jniLibs/`.
 
 2. **Build the APK or open in Android Studio:**
    ```bash
    bash tools/build-android-apk.sh
    ```
-   Or open `frontends/pocket-android` directly in Android Studio, let Gradle sync, and build a debug or release APK/AAB.
-
-   #warning!! 
-   Configuration: The Android frontend has been configured to propery align for Google play policy verification, and 16kb paging compatable and android sdk level 36.
-   The project ouputs to packagename space com.appydroid.pocketgiz, Configure this if you wish to build your own App, Since this is already available on Google play your android device will likely reject the install as the Sign key
-   is registered to this package name already. the result will Android OS Will prompt you to install from the legitmate source on google playstore. https://play.google.com/store/apps/details?id=com.appydroid.pocketgiz
+   Alternatively, open `frontends/pocket-android` in Android Studio, allow Gradle sync, and build a debug or release APK/AAB.
 
 ### Desktop & CLI (Linux / Windows)
 
 ```bash
-# Build workspace and Unicorn ARM CPU backend
 cargo build --release --workspace
 cargo build --release -p pocket-cli --features unicorn
 cargo build --release -p pocket-desktop --features unicorn
 ```
+
+## Documentation
+
+* **[docs/GTSHELL-ARCHITECTURE.md](docs/GTSHELL-ARCHITECTURE.md)** — Technical architecture of the WebView GTShell, TAT skin parser, virtual flash disks, Homebrew format, and Smart Adds feed.
+* **[docs/ANDROID-BUILD.md](docs/ANDROID-BUILD.md)** — Step-by-step Android NDK, Rust, and Gradle build instructions.
 
 ## Legal Notice & License
 
@@ -132,9 +171,10 @@ PocketGiz does not contain or distribute copyrighted Microsoft system DLLs, Gizm
 
 PocketGiz retains the upstream dual license under **[Apache-2.0](LICENSE-APACHE) OR [MIT](LICENSE-MIT)**, at your option.
 
-## Credits & Upstream
+## Credits
 
-* **[PocketHLE](https://github.com/j92580498-max/PocketHLE)** — Upstream high-level Windows CE / Gizmondo emulator core and architecture.
+* **AppyDroid Development** — PocketGiz Android frontend (`com.appydroid.pocketgiz`), Kotlin hardware bridges, WebView GTShell reconstruction (`parser.js`), Homebrew launcher ecosystem, shaders, and the PocketGiz Patcher utility.
+* **[PocketHLE](https://github.com/j92580498-max/PocketHLE)** — Upstream high-level Windows CE / Gizmondo emulator core, ARM/Unicorn runner, and WinCE HLE architecture.
 * **[touchHLE](https://github.com/touchHLE/touchHLE)** & **[EKA2L1](https://github.com/EKA2L1/EKA2L1)** — High-level mobile emulation design inspiration.
 * **[j2me-loader](https://github.com/nikita36078/j2me-loader)** — Mobile library and launcher UX inspiration.
 * **Community Testers & Contributors** — Everyone testing builds, reporting compatibility results, and creating media and homebrew for PocketGiz.
