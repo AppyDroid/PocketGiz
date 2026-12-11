@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
   <a href="https://sites.google.com/view/pocketgiz/home">
     <img src="https://img.shields.io/badge/Website-PocketGiz%20%26%20Patcher-00A86B?style=for-the-badge&logo=googlechrome&logoColor=white" alt="PocketGiz Official Website" />
   </a>
-  <a href="https://www.reddit.com/r/PocketGiz/">
+  <a href="[https://www.reddit.com/r/PocketGiz/](https://www.reddit.com/r/ProjectGizmondo/)">
     <img src="https://img.shields.io/badge/Reddit-Join%20Community-FF4500?style=for-the-badge&logo=reddit&logoColor=white" alt="PocketGiz Reddit Community" />
   </a>
 </p>
