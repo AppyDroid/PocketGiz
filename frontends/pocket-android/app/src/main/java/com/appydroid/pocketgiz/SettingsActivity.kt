@@ -89,65 +89,17 @@ class SettingsActivity : AppCompatActivity() {
             }
 
             toggle("gprs_enabled", "GPRS/data", current.gprsEnabled) { current = current.copy(gprsEnabled = it) }
-            toggle("gps_fixed_enabled", "Fixed GPS position", current.gpsFixedEnabled) { current = current.copy(gpsFixedEnabled = it) }
-
-            fun coordinate(keyName: String, label: String, latitude: Boolean) {
-                giz.addPreference(androidx.preference.EditTextPreference(requireContext()).apply {
-                    key = keyName
-                    title = label
-                    isPersistent = false
-                    text = (if (latitude) current.gpsFixedLatitude else current.gpsFixedLongitude).toString()
-                    summaryProvider = androidx.preference.EditTextPreference.SimpleSummaryProvider.getInstance()
-                    setOnBindEditTextListener {
-                        it.inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
-                    }
-                    setOnPreferenceChangeListener { _, value ->
-                        val number = value.toString().trim().replace(',', '.').toDoubleOrNull()
-                        val limit = if (latitude) 90.0 else 180.0
-                        if (number == null || !number.isFinite() || number !in -limit..limit) {
-                            android.widget.Toast.makeText(context, "Invalid coordinate (−$limit to $limit)", android.widget.Toast.LENGTH_LONG).show()
-                            false
-                        } else {
-                            current = if (latitude) current.copy(gpsFixedLatitude = number) else current.copy(gpsFixedLongitude = number)
-                            writeConfig()
-                            true
-                        }
-                    }
-                })
-            }
-
-            coordinate("gps_fixed_latitude", "Latitude", true)
-            coordinate("gps_fixed_longitude", "Longitude", false)
-
-            positionPreference = object : Preference(requireContext()) {
-                override fun onBindViewHolder(holder: androidx.preference.PreferenceViewHolder) {
-                    super.onBindViewHolder(holder)
-                    val button = holder.findViewById(android.R.id.button1) as android.widget.Button
-                    button.isEnabled = isEnabled
-                    button.setOnClickListener { fillDevicePosition() }
-                }
-            }.apply {
-                key = "gps_fill_position"
-                title = "Device position"
-                isPersistent = false
-                summary = "Copy the latest known position, or request a new fix."
-                widgetLayoutResource = R.layout.preference_fill_position
-                setOnPreferenceClickListener {
-                    fillDevicePosition()
-                    true
-                }
-            }
-            giz.addPreference(positionPreference!!)
+           // toggle("gps_fixed_enabled", "Fixed GPS position", current.gpsFixedEnabled) { current = current.copy(gpsFixedEnabled = it) }
 
             giz.addPreference(ListPreference(requireContext()).apply {
                 key = "dpad_deadzone"
                 title = "D-pad dead zone"
                 isPersistent = false
-                entries = arrayOf("Small", "Medium", "Large (precise)")
+                entries = arrayOf("Small", "Medium", "Large")
                 entryValues = arrayOf("small", "medium", "large")
 
-// Read the global string value (defaulting to "large" if missing or unparseable)
-                value = runCatching { JSONObject(current.originalJson).optString("dpad_deadzone", "large") }.getOrDefault("large")
+// Read the global string value (defaulting to "small" if missing or unparseable)
+                value = runCatching { JSONObject(current.originalJson).optString("dpad_deadzone", "small") }.getOrDefault("large")
 
                 summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
                 setOnPreferenceChangeListener { _, v ->
@@ -165,7 +117,7 @@ class SettingsActivity : AppCompatActivity() {
             val display = findPreference<androidx.preference.PreferenceScreen>("display_options")!!
             display.addPreference(ListPreference(requireContext()).apply {
                 key = "upscale_filter"
-                title = "Filter"
+                title = "Upscale filters"
                 isPersistent = false
                 entries = arrayOf("Reconstruction", "SMAA", "SMAA Soft", "xBRZ", "Bicubic", "Lanczos", "Bilinear", "Nearest")
                 entryValues = arrayOf("reconstruction", "smaa", "smaa_soft", "xbrz", "bicubic", "lanczos", "bilinear", "nearest")
@@ -182,10 +134,10 @@ class SettingsActivity : AppCompatActivity() {
                 key = "android_display_scale"
                 title = "Display scale"
                 isPersistent = false
-                entries = arrayOf("Auto (largest integer scale that fits)", "Native ×1", "×2", "×3", "×4")
+                entries = arrayOf("Auto scale", "×1", "×2", "×3", "×4")
                 entryValues = arrayOf("0", "1", "2", "3", "4")
                 value = current.displayScale.toString()
-                summary = "Whole multiples of the native resolution. Larger scales are limited to the available space."
+                summary = "Auto scale to fit screen or Native x1 x2 x3 x4 presets"
                 setOnPreferenceChangeListener { _, v ->
                     current = current.copy(displayScale = v.toString().toInt())
                     writeConfig()
@@ -196,7 +148,7 @@ class SettingsActivity : AppCompatActivity() {
             giz.addPreference(SwitchPreferenceCompat(requireContext()).apply {
                 key = "bluetooth_enabled"
                 title = "Bluetooth hardware (Classic / RFCOMM)"
-                summary = "Use the device radio for Gizmondo Bluetooth games"
+                summary = "Use the device Bluetooth for Gizmondo Bluetooth enabled games"
                 isPersistent = false
                 isChecked = current.bluetoothEnabled
                 setOnPreferenceChangeListener { _, value ->
@@ -208,8 +160,8 @@ class SettingsActivity : AppCompatActivity() {
 
             giz.addPreference(SwitchPreferenceCompat(requireContext()).apply {
                 key = "camera_enabled"
-                title = "Camera hardware (CAM1)"
-                summary = "Allow games to use the rear camera (next launch)"
+                title = "Camera hardware"
+                summary = "Allow games to use the rear android camera"
                 isPersistent = false
                 isChecked = current.cameraEnabled
                 setOnPreferenceChangeListener { _, value ->
@@ -222,7 +174,7 @@ class SettingsActivity : AppCompatActivity() {
             giz.addPreference(SwitchPreferenceCompat(requireContext()).apply {
                 key = "gps_enabled"
                 title = "GPS / device location (GPS1)"
-                summary = "Real device location; fixed position works independently of this option."
+                summary = "Real android device location services"
                 isPersistent = false
                 isChecked = current.gpsEnabled
                 setOnPreferenceChangeListener { _, value ->
@@ -232,45 +184,7 @@ class SettingsActivity : AppCompatActivity() {
                 }
             })
 
-            giz.addPreference(androidx.preference.EditTextPreference(requireContext()).apply {
-                key = "colors_server_url"
-                title = "Colors multiplayer server"
-                summary = "Host, IP or URL, for example nas.local:8080. Applied on the next launch."
-                isPersistent = false
-                text = current.colorsServerUrl
-                setOnPreferenceChangeListener { _, value ->
-                    val inputStr = value.toString().trim()
-                    val origin = if (inputStr.isEmpty() || inputStr.contains("://")) inputStr else "http://$inputStr"
-                    val uri = origin.toUri()
-                    if (origin.isNotEmpty() && (uri.scheme !in listOf("http", "https") || uri.host.isNullOrBlank() || !uri.userInfo.isNullOrBlank() || !uri.query.isNullOrBlank() || !uri.fragment.isNullOrBlank() || (uri.path ?: "") !in listOf("", "/"))) {
-                        android.widget.Toast.makeText(context, "Enter a host or HTTP(S) origin without a path", android.widget.Toast.LENGTH_LONG).show()
-                        false
-                    } else {
-                        current = current.copy(colorsServerUrl = origin.trimEnd('/'))
-                        writeConfig()
-                        true
-                    }
-                }
-            })
 
-            giz.addPreference(androidx.preference.EditTextPreference(requireContext()).apply {
-                key = "colors_terminal_id"
-                title = "Colors player ID (optional)"
-                summary = "Leave empty to keep this installation's identity"
-                isPersistent = false
-                text = current.colorsTerminalId
-                setOnPreferenceChangeListener { _, value ->
-                    val identity = value.toString().trim()
-                    if(identity.length > 128 || !identity.matches(Regex("[A-Za-z0-9_.-]*"))) {
-                        android.widget.Toast.makeText(context, "ID: ASCII letters, digits, hyphen, dot or underscore (maximum 128 characters)", android.widget.Toast.LENGTH_LONG).show()
-                        false
-                    } else {
-                        current = current.copy(colorsTerminalId = identity)
-                        writeConfig()
-                        true
-                    }
-                }
-            })
 
             val input = preferenceManager.createPreferenceScreen(requireContext()).apply {
                 key = "input_options"
@@ -350,7 +264,7 @@ class SettingsActivity : AppCompatActivity() {
                 title = "Unimplemented API report"
                 isPersistent = false
                 isChecked = current.logUnimplementedApis
-                summary = "Writes pockethle-unimplemented.log in the library folder."
+                summary = "Writes PocketGiz.txt log in the library folder."
                 setOnPreferenceChangeListener { _, v ->
                     current = current.copy(logUnimplementedApis = v as Boolean)
                     writeConfig()

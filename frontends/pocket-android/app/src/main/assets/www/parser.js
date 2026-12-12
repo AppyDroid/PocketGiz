@@ -3203,7 +3203,7 @@ async function renderLostWebServicesMenu(screen) {
 }
 
 function buildGameGraphicUrl(game) {
-    if (!game || !game.id) return '';
+    if (!game || !game.id) return 'stock.bmp';
 
     if (game.id === "homebrew_launcher") {
         return 'homebrew.bmp';
@@ -3216,7 +3216,9 @@ function buildGameGraphicUrl(game) {
 
     if (window.NativeBridge && typeof window.NativeBridge.findGameGraphic === 'function') {
         const foundUrl = window.NativeBridge.findGameGraphic(rootDir, game.id, game.executable || '');
-        if (foundUrl) return foundUrl;
+        if (foundUrl && !foundUrl.toLowerCase().endsWith('icon.png') && !foundUrl.startsWith('data:')) {
+            return foundUrl;
+        }
     }
 
     const gameFolder = rootDir + '/games/' + game.id + '/extracted/';
@@ -3351,37 +3353,49 @@ async function renderCustomGameMenu(screen) {
     arrowDown.innerHTML = `<img src="${downArrowUrl}" style="width: 20px; height: 10px;">`;
     container.appendChild(arrowDown);
 
-    function updateGraphic() {
+function updateGraphic() {
         if (installedGamesLibrary.length === 0) {
-            graphicImg.style.display = 'none';
+            graphicImg.onerror = null;
+            graphicImg.src = 'stock.bmp';
+            graphicImg.style.display = 'block';
             return;
         }
 
         const selectedGame = installedGamesLibrary[currentGameIndex];
-        const imgUrl = buildGameGraphicUrl(selectedGame);
+        const candidates = [];
 
-        if (imgUrl) {
-            graphicImg.src = imgUrl;
-            graphicImg.style.display = 'block';
+        const primaryUrl = buildGameGraphicUrl(selectedGame);
+        if (primaryUrl) candidates.push(primaryUrl);
 
-            graphicImg.onerror = function() {
-                this.style.display = 'none';
-                if (selectedGame.executable) {
-                    const exeName = selectedGame.executable.split('/').pop();
-                    const bmpName = exeName.replace(/\.exe$/i, '.bmp');
-                    const rootDir = window.LibraryPaths ? window.LibraryPaths.root() : '';
-                    const gameFolder = rootDir + '/games/' + selectedGame.id + '/extracted/';
-                    const fallbackUrl = 'file://' + gameFolder + bmpName;
-
-                    if (this.src !== fallbackUrl) {
-                        this.src = fallbackUrl;
-                        this.style.display = 'block';
-                    }
-                }
-            };
-        } else {
-            graphicImg.style.display = 'none';
+        if (selectedGame && !selectedGame.isSystemLauncher && selectedGame.executable) {
+            const exeName = selectedGame.executable.split('/').pop();
+            const bmpName = exeName.replace(/\.exe$/i, '.bmp');
+            const rootDir = window.LibraryPaths ? window.LibraryPaths.root() : '';
+            const gameFolder = rootDir + '/games/' + selectedGame.id + '/extracted/';
+            const exeBmpUrl = 'file://' + gameFolder + bmpName;
+            if (!candidates.includes(exeBmpUrl)) {
+                candidates.push(exeBmpUrl);
+            }
         }
+
+        if (!candidates.includes('stock.bmp')) {
+            candidates.push('stock.bmp');
+        }
+
+        let attemptIdx = 0;
+        graphicImg.onerror = function() {
+            attemptIdx++;
+            if (attemptIdx < candidates.length) {
+                this.src = candidates[attemptIdx];
+                this.style.display = 'block';
+            } else {
+                this.onerror = null;
+                this.style.display = 'none';
+            }
+        };
+
+        graphicImg.src = candidates[0];
+        graphicImg.style.display = 'block';
     }
 
     function drawSlots() {

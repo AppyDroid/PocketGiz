@@ -3,6 +3,7 @@ package com.appydroid.pocketgiz
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.util.LruCache
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -18,8 +19,8 @@ import java.io.File
 
 /**
  * RecyclerView adapter for the library screen — curved dark-denim game cards
- * with a top-right settings cog, full-bleed sticker support, thin edge-to-edge
- * BMP preview banners nestled below the settings cog, and a bottom title capsule.
+ * with a top-right settings cog, full-bleed sticker support, stock 265x160
+ * game card template with overlaid BMP banners, and a bottom title capsule.
  */
 class GameAdapter(
     private val onRun: (GameEntry) -> Unit,
@@ -30,12 +31,21 @@ class GameAdapter(
     private val libraryRoot: String,
 ) : RecyclerView.Adapter<GameAdapter.ViewHolder>() {
 
+    companion object {
+        // Fine-tune these 4 ratios (0.0f..1.0f of the 265x160 game card.bmp) to align the BMP banner:
+        private const val BANNER_LEFT_RATIO = 0.012f    // ~3px inset from left edge
+        private const val BANNER_RIGHT_RATIO = 0.012f   // ~3px inset from right edge
+        private const val BANNER_TOP_RATIO = 0.462f     // ~74px from top (just below the chevrons)
+        private const val BANNER_BOTTOM_RATIO = 0.015f  // ~2.5px from bottom edge
+    }
+
     private var items: List<GameEntry> = emptyList()
+    private var defaultCardBitmap: Bitmap? = null
+    private var defaultCardChecked = false
 
     private enum class ArtworkStyle {
         STICKER,
         BANNER,
-        SMALL_ICON,
     }
 
     private data class CachedArtwork(
@@ -62,6 +72,17 @@ class GameAdapter(
 
     override fun getItemCount(): Int = items.size
 
+    private fun getDefaultCardBitmap(context: Context): Bitmap? {
+        if (defaultCardChecked) return defaultCardBitmap
+        defaultCardChecked = true
+        defaultCardBitmap = listOf("www/game card.bmp", "game card.bmp").firstNotNullOfOrNull { assetPath ->
+            runCatching {
+                context.assets.open(assetPath).use { BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+        }
+        return defaultCardBitmap
+    }
+
     private fun resolveArtwork(context: Context, entry: GameEntry): CachedArtwork? {
         if (entry.id == "GTSHELL") {
             val cacheKey = "asset:www/sticker.png"
@@ -81,7 +102,7 @@ class GameAdapter(
         // 1. Custom sticker.png keeps full-bleed card presentation
         candidates.add(File(extractedDir, "sticker.png") to ArtworkStyle.STICKER)
 
-        // 2. Extracted cartridge label art renders as a clean wide banner
+        // 2. Extracted cartridge label art renders inside the lower banner slot
         candidates.add(File(gameDir, "cartridge.png") to ArtworkStyle.BANNER)
 
         // 3. Auto-discover .bmp artwork inside extracted/ (executable folder first, then root)
@@ -114,20 +135,15 @@ class GameAdapter(
             }
         }
 
-        // 4. Fallback to extracted Windows PE icon
-        candidates.add(File(gameDir, "icon.png") to ArtworkStyle.SMALL_ICON)
-
-        for ((file, hintedStyle) in candidates) {
+        for ((file, style) in candidates) {
             if (!file.isFile) continue
             val cacheKey = "${file.absolutePath}:${file.lastModified()}"
             artworkCache.get(cacheKey)?.let { return it }
 
             val bmp = decodeSampledBitmap(file, maxDim = 640) ?: continue
-            val style = if (bmp.width <= 64 && bmp.height <= 64) {
-                ArtworkStyle.SMALL_ICON
-            } else {
-                hintedStyle
-            }
+            // Skip tiny 32x32 / 64x64 icons so they fall back to the clean NO PREVIEW.BMP card
+            if (bmp.width <= 64 && bmp.height <= 64) continue
+
             return CachedArtwork(bmp, style).also {
                 artworkCache.put(cacheKey, it)
             }
@@ -157,24 +173,64 @@ class GameAdapter(
         private val previewImage: ImageView = view.findViewById(R.id.game_preview_image)
         private val fallbackGlyph: View? = (previewFallback as? ViewGroup)?.getChildAt(0)
 
-        private val density = view.resources.displayMetrics.density
-        private val bannerTopPx = (42 * density).toInt()
-        private val bannerBottomPx = (8 * density).toInt()
-        private val smallIconSizePx = (44 * density).toInt()
-        private val smallIconTopPx = (46 * density).toInt()
+        private val previewContainer = previewImage.parent as FrameLayout
+        private val cardBackdropImage = ImageView(view.context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.FIT_XY
+            visibility = View.GONE
+        }
+
+        private var currentStyle: ArtworkStyle? = null
+
+        init {
+            val previewIdx = previewContainer.indexOfChild(previewImage).coerceAtLeast(0)
+            previewContainer.addView(cardBackdropImage, previewIdx)
+            previewContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    if (currentStyle == ArtworkStyle.BANNER) {
+                        applyBannerLayout(right - left, bottom - top)
+                    }
+                }
+            }
+        }
+
+        private fun applyBannerLayout(containerW: Int, containerH: Int) {
+            if (containerW <= 0 || containerH <= 0) return
+            val lp = previewImage.layoutParams as FrameLayout.LayoutParams
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = (containerW * BANNER_LEFT_RATIO).toInt()
+            lp.rightMargin = (containerW * BANNER_RIGHT_RATIO).toInt()
+            lp.topMargin = (containerH * BANNER_TOP_RATIO).toInt()
+            lp.bottomMargin = (containerH * BANNER_BOTTOM_RATIO).toInt()
+            previewImage.layoutParams = lp
+        }
 
         fun bind(entry: GameEntry) {
             title.text = entry.displayName
 
             val artwork = resolveArtwork(itemView.context, entry)
+            val stockCardBmp = getDefaultCardBitmap(itemView.context)
+            currentStyle = artwork?.style
+
             val lp = previewImage.layoutParams as FrameLayout.LayoutParams
             previewImage.setPadding(0, 0, 0, 0)
+            previewImage.setBackgroundColor(Color.TRANSPARENT)
 
             when (artwork?.style) {
                 ArtworkStyle.STICKER -> {
+                    cardBackdropImage.setImageBitmap(null)
+                    cardBackdropImage.visibility = View.GONE
+
                     lp.width = ViewGroup.LayoutParams.MATCH_PARENT
                     lp.height = ViewGroup.LayoutParams.MATCH_PARENT
                     lp.gravity = Gravity.CENTER
+                    lp.leftMargin = 0
+                    lp.rightMargin = 0
                     lp.topMargin = 0
                     lp.bottomMargin = 0
                     previewImage.layoutParams = lp
@@ -185,37 +241,48 @@ class GameAdapter(
                 }
 
                 ArtworkStyle.BANNER -> {
-                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-                    lp.gravity = Gravity.CENTER
-                    lp.topMargin = bannerTopPx
-                    lp.bottomMargin = bannerBottomPx
-                    previewImage.layoutParams = lp
-                    previewImage.scaleType = ImageView.ScaleType.FIT_CENTER
+                    if (stockCardBmp != null) {
+                        cardBackdropImage.setImageBitmap(stockCardBmp)
+                        cardBackdropImage.visibility = View.VISIBLE
+                    } else {
+                        cardBackdropImage.setImageBitmap(null)
+                        cardBackdropImage.visibility = View.GONE
+                    }
+
+                    val isWideBanner = artwork.bitmap.width >= artwork.bitmap.height * 1.8f
+                    previewImage.scaleType = if (isWideBanner) {
+                        ImageView.ScaleType.FIT_XY
+                    } else {
+                        previewImage.setBackgroundColor(Color.parseColor("#DCDCDC"))
+                        ImageView.ScaleType.FIT_CENTER
+                    }
                     previewImage.setImageBitmap(artwork.bitmap)
                     previewImage.visibility = View.VISIBLE
                     previewFallback.visibility = View.GONE
-                }
 
-                ArtworkStyle.SMALL_ICON -> {
-                    lp.width = smallIconSizePx
-                    lp.height = smallIconSizePx
-                    lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    lp.topMargin = smallIconTopPx
-                    lp.bottomMargin = 0
-                    previewImage.layoutParams = lp
-                    previewImage.scaleType = ImageView.ScaleType.FIT_CENTER
-                    previewImage.setImageBitmap(artwork.bitmap)
-                    previewImage.visibility = View.VISIBLE
-                    previewFallback.visibility = View.VISIBLE
-                    fallbackGlyph?.visibility = View.GONE
+                    if (previewContainer.width > 0 && previewContainer.height > 0) {
+                        applyBannerLayout(previewContainer.width, previewContainer.height)
+                    } else {
+                        previewContainer.post {
+                            applyBannerLayout(previewContainer.width, previewContainer.height)
+                        }
+                    }
                 }
 
                 null -> {
                     previewImage.setImageBitmap(null)
                     previewImage.visibility = View.GONE
-                    previewFallback.visibility = View.VISIBLE
-                    fallbackGlyph?.visibility = View.VISIBLE
+
+                    if (stockCardBmp != null) {
+                        cardBackdropImage.setImageBitmap(stockCardBmp)
+                        cardBackdropImage.visibility = View.VISIBLE
+                        previewFallback.visibility = View.GONE
+                    } else {
+                        cardBackdropImage.setImageBitmap(null)
+                        cardBackdropImage.visibility = View.GONE
+                        previewFallback.visibility = View.VISIBLE
+                        fallbackGlyph?.visibility = View.VISIBLE
+                    }
                 }
             }
 

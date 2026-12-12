@@ -11,8 +11,8 @@ android {
         applicationId = "com.appydroid.pocketgiz"
         minSdk = 28
         targetSdk = 36
-        versionCode = 29
-        versionName = "3.8"
+        versionCode = 31
+        versionName = "4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
