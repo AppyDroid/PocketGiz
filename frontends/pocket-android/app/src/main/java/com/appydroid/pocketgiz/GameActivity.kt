@@ -19,11 +19,19 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+<<<<<<< HEAD
+=======
+import android.view.ViewGroup
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ProgressBar
 import android.widget.TextView
+<<<<<<< HEAD
+=======
+import androidx.activity.OnBackPressedCallback
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -56,6 +64,13 @@ class GameActivity : AppCompatActivity() {
     private lateinit var gameControls: View
     private lateinit var glRenderer: AndroidFrameRenderer
     private var displayScale = 0
+<<<<<<< HEAD
+=======
+    private var screenMode = SCREEN_MODE_STANDARD
+    private var fullScopeStretch = false
+    private var standardAreaMargins: IntArray? = null
+    private lateinit var fullscreenHudPill: View
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     private lateinit var bindings: InputBindings
 
     @Volatile private var session: Long = 0
@@ -76,11 +91,20 @@ class GameActivity : AppCompatActivity() {
     private val heldGuestKeys = HashMap<Int, Int>()
     private val heldVirtualKeys = HashSet<Int>()
     private val heldAxisKeys = HashMap<String, Int>()
+<<<<<<< HEAD
+=======
+    private val heldChordButtons = HashSet<Int>()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     private var surfacePointerDown = false
     private var lastPointerX = 0
     private var lastPointerY = 0
 
     private val mainHandler = Handler(Looper.getMainLooper())
+<<<<<<< HEAD
+=======
+    private val hideHudRunnable = Runnable { hideFullscreenHud() }
+    private var modeToast: android.widget.Toast? = null
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
     private val pollTick = object : Runnable {
         override fun run() {
@@ -392,6 +416,7 @@ class GameActivity : AppCompatActivity() {
         }
     }
 
+<<<<<<< HEAD
     private fun syncShellWebViewToGameViewport() {
         val webView = findViewById<WebView>(R.id.shell_webview)
         val cameraPreview = findViewById<android.view.TextureView>(R.id.camera_preview)
@@ -407,16 +432,119 @@ class GameActivity : AppCompatActivity() {
             listOfNotNull(webView, cameraPreview).forEach { targetView ->
                 val lp = targetView.layoutParams
                 if (lp is androidx.constraintlayout.widget.ConstraintLayout.LayoutParams) {
+=======
+    private fun showModeToast(message: String) {
+        modeToast?.cancel()
+        modeToast = android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).also {
+            it.show()
+        }
+    }
+
+    private fun fitActiveWebViewContent(webView: WebView?) {
+        if (webView == null || webView.visibility != View.VISIBLE) return
+        val script = """
+            (function() {
+                if (document.getElementById('gizmondo-screen')) {
+                    if (typeof fitScreen === 'function') fitScreen();
+                    return;
+                }
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (!meta && document.head) {
+                    meta = document.createElement('meta');
+                    meta.name = 'viewport';
+                    document.head.appendChild(meta);
+                }
+                if (meta) {
+                    meta.setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no');
+                }
+                var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
+                var visibleNonCanvas = Array.prototype.slice.call(document.body ? document.body.children : []).filter(function(el) {
+                    var tag = el.tagName;
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'CANVAS') return false;
+                    if (el.querySelector && el.querySelector('canvas') && el.children.length === 1) return false;
+                    var cs = window.getComputedStyle(el);
+                    return cs.display !== 'none' && cs.visibility !== 'hidden' && el.offsetWidth > 0 && el.offsetHeight > 0;
+                });
+                var styleId = 'pocketgiz-homebrew-fit';
+                var styleEl = document.getElementById(styleId);
+                if (!styleEl) {
+                    styleEl = document.createElement('style');
+                    styleEl.id = styleId;
+                    (document.head || document.documentElement).appendChild(styleEl);
+                }
+                if (canvases.length === 1 && visibleNonCanvas.length === 0) {
+                    styleEl.textContent =
+                        'html, body { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; display: flex !important; align-items: center !important; justify-content: center !important; }' +
+                        'canvas { width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; object-fit: contain !important; display: block !important; }';
+                } else {
+                    styleEl.textContent = 'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: #000 !important; }';
+                    var fitDom = function() {
+                        if (!document.body) return;
+                        if (!window.__pgBaseW) {
+                            document.body.style.transform = '';
+                            window.__pgBaseW = Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, 320);
+                            window.__pgBaseH = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, 240);
+                        }
+                        var s = Math.min(window.innerWidth / window.__pgBaseW, window.innerHeight / window.__pgBaseH);
+                        document.body.style.transformOrigin = 'top left';
+                        document.body.style.transform = 'scale(' + s + ')';
+                        document.body.style.width = window.__pgBaseW + 'px';
+                        document.body.style.height = window.__pgBaseH + 'px';
+                    };
+                    if (!window.__pgResizeBound) {
+                        window.__pgResizeBound = true;
+                        window.addEventListener('resize', fitDom);
+                    }
+                    fitDom();
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
+    }
+
+    private fun updateShellWebViewBounds(availW: Int, availH: Int) {
+        if (availW <= 0 || availH <= 0) return
+        val webView = findViewById<WebView>(R.id.shell_webview)
+        val cameraPreview = findViewById<android.view.TextureView>(R.id.camera_preview)
+        val effectiveScale = if (screenMode == SCREEN_MODE_FULL_SCOPE) DISPLAY_SCALE_FULL_ASPECT else displayScale
+        val rect = displayRect(availW, availH, 320, 240, effectiveScale)
+        val targetW = rect.width.coerceAtLeast(1)
+        val targetH = rect.height.coerceAtLeast(1)
+
+        listOfNotNull(webView, cameraPreview).forEach { targetView ->
+            val lp = targetView.layoutParams
+            if (lp is androidx.constraintlayout.widget.ConstraintLayout.LayoutParams) {
+                if (lp.dimensionRatio != null || lp.width != targetW || lp.height != targetH) {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                     lp.dimensionRatio = null
                     lp.width = targetW
                     lp.height = targetH
                     targetView.layoutParams = lp
                 }
             }
+<<<<<<< HEAD
 
             if (cameraPreview != null && cameraPreview.visibility == View.VISIBLE) {
                 cameraPreview.post { adjustCameraRotation(cameraPreview) }
             }
+=======
+        }
+
+        if (webView != null && webView.visibility == View.VISIBLE) {
+            webView.post { fitActiveWebViewContent(webView) }
+        }
+        if (cameraPreview != null && cameraPreview.visibility == View.VISIBLE) {
+            cameraPreview.post { adjustCameraRotation(cameraPreview) }
+        }
+    }
+
+    private fun syncShellWebViewToGameViewport() {
+        val gameArea = findViewById<View>(R.id.game_area) ?: return
+        if (gameArea.width > 0 && gameArea.height > 0) {
+            updateShellWebViewBounds(gameArea.width, gameArea.height)
+        } else {
+            gameArea.post { updateShellWebViewBounds(gameArea.width, gameArea.height) }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
     }
 
@@ -973,6 +1101,24 @@ class GameActivity : AppCompatActivity() {
         setContentView(R.layout.activity_game)
         gameControls = findViewById(R.id.game_controls)
         gameControls.alpha = controlsOpacity
+<<<<<<< HEAD
+=======
+
+        findViewById<View>(R.id.game_area)?.let { area ->
+            (area.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                standardAreaMargins = intArrayOf(lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin)
+            }
+            area.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
+                val newW = r - l
+                val newH = b - t
+                if (newW != (or_ - ol) || newH != (ob - ot)) {
+                    updateShellWebViewBounds(newW, newH)
+                    applyScreenTransforms(animate = false)
+                }
+            }
+        }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes.layoutInDisplayCutoutMode =
@@ -999,7 +1145,11 @@ class GameActivity : AppCompatActivity() {
             }
             setOnClickListener {
                 it.isEnabled = false
+<<<<<<< HEAD
                 onBackPressed()
+=======
+                handleBackNavigation()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 it.isEnabled = true
             }
         }
@@ -1008,6 +1158,36 @@ class GameActivity : AppCompatActivity() {
         wireSurfaceTouchInput()
         wireVirtualGamepad()
 
+<<<<<<< HEAD
+=======
+        fullscreenHudPill = findViewById(R.id.fullscreen_hud_pill)
+        findViewById<View>(R.id.btn_hud_screen_mode).setOnClickListener { view ->
+            controlHaptic(view)
+            cycleScreenMode()
+        }
+        findViewById<View>(R.id.btn_hud_exit).setOnClickListener { view ->
+            controlHaptic(view)
+            hideFullscreenHud()
+            handleBackNavigation()
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackNavigation()
+            }
+        })
+
+        val uiPrefs = getSharedPreferences("PocketGizPrefs", MODE_PRIVATE)
+        fullScopeStretch = uiPrefs.getBoolean("full_scope_stretch", false)
+        val initialMode = uiPrefs.getInt("default_screen_mode", SCREEN_MODE_STANDARD)
+            .coerceIn(SCREEN_MODE_STANDARD, SCREEN_MODE_FULL_SCOPE)
+        if (initialMode != SCREEN_MODE_STANDARD) {
+            findViewById<View>(R.id.game_root)?.post {
+                applyScreenMode(initialMode, animate = false)
+            }
+        }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         BluetoothHost.initialize(this)
         CameraHost.initialize(this)
         GpsHost.initialize(this)
@@ -1115,6 +1295,14 @@ class GameActivity : AppCompatActivity() {
                     }
                     return false
                 }
+<<<<<<< HEAD
+=======
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    fitActiveWebViewContent(view)
+                }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             }
 
             webView.loadUrl("file:///android_asset/www/index.html")
@@ -1286,10 +1474,19 @@ class GameActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         hideSystemBars()
+<<<<<<< HEAD
         syncShellWebViewToGameViewport()
         lastFrame?.let {
             glRenderer.submit(it)
             surface.requestRender()
+=======
+        findViewById<View>(R.id.game_root)?.post {
+            applyScreenMode(screenMode, animate = false)
+            lastFrame?.let {
+                glRenderer.submit(it)
+                surface.requestRender()
+            }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
     }
 
@@ -1300,6 +1497,16 @@ class GameActivity : AppCompatActivity() {
             com.appydroid.pocketgiz.RemoteConsole.activeSurface = this.surface
             surface.onResume()
         }
+<<<<<<< HEAD
+=======
+        fullScopeStretch = getSharedPreferences("PocketGizPrefs", MODE_PRIVATE)
+            .getBoolean("full_scope_stretch", false)
+        if (screenMode == SCREEN_MODE_FULL_SCOPE) {
+            findViewById<View>(R.id.game_root)?.post {
+                applyScreenMode(SCREEN_MODE_FULL_SCOPE, animate = false)
+            }
+        }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         CameraHost.resume()
         GpsHost.resume()
         VibrationHost.resume()
@@ -1314,6 +1521,11 @@ class GameActivity : AppCompatActivity() {
         CameraHost.pause()
         GpsHost.pause()
         VibrationHost.pause()
+<<<<<<< HEAD
+=======
+        modeToast?.cancel()
+        heldChordButtons.clear()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         releaseHeldInput()
         stopAudio()
         super.onPause()
@@ -1329,9 +1541,13 @@ class GameActivity : AppCompatActivity() {
         return true
     }
 
+<<<<<<< HEAD
     @SuppressLint("GestureBackNavigation")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+=======
+    private fun handleBackNavigation() {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         if (joiningSession) return
 
         if (session != 0L) {
@@ -1349,13 +1565,22 @@ class GameActivity : AppCompatActivity() {
             val originalId = intent.getStringExtra(EXTRA_GAME_ID)
 
             if (originalId == "GTSHELL" && webView != null && webView.visibility == View.VISIBLE) {
+<<<<<<< HEAD
                 if (webView.url?.contains("Homebrew") == true || webView.url?.contains("whereami.html") == true || webView.url?.contains("findnearest.html") == true) {
+=======
+                val url = webView.url.orEmpty()
+                if (url.contains("Homebrew") || url.contains("whereami.html") || url.contains("findnearest.html")) {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                     webView.loadUrl("file:///android_asset/www/index.html")
                     return
                 }
             }
 
+<<<<<<< HEAD
             super.onBackPressed()
+=======
+            finish()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
     }
 
@@ -1365,6 +1590,10 @@ class GameActivity : AppCompatActivity() {
         CameraHost.closeAll()
         GpsHost.closeAll()
         VibrationHost.closeAll()
+<<<<<<< HEAD
+=======
+        modeToast?.cancel()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         finishSession()
         mainHandler.removeCallbacksAndMessages(null)
         surface.onPause()
@@ -1586,6 +1815,16 @@ class GameActivity : AppCompatActivity() {
         }.getOrDefault(LauncherConfig.default())
     }
 
+<<<<<<< HEAD
+=======
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (screenMode == SCREEN_MODE_FULL_SCOPE && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            revealFullscreenHudTemporarily()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_F10) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -1594,11 +1833,52 @@ class GameActivity : AppCompatActivity() {
             }
             return true
         }
+<<<<<<< HEAD
+=======
+
+        // Handheld out-of-the-box chords (work even if Select is unassigned):
+        //   Select + Start -> Cycle Screen Mode (Standard / Enlarged / Full Scope)
+        //   Select + B     -> Exit / Back (returns from native games & Homebrew to GTShell)
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT ||
+            event.keyCode == KeyEvent.KEYCODE_BUTTON_START ||
+            event.keyCode == KeyEvent.KEYCODE_BUTTON_B
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                heldChordButtons.add(event.keyCode)
+                if (event.repeatCount == 0 && heldChordButtons.contains(KeyEvent.KEYCODE_BUTTON_SELECT)) {
+                    if (heldChordButtons.contains(KeyEvent.KEYCODE_BUTTON_START)) {
+                        releaseHeldInput()
+                        cycleScreenMode()
+                        return true
+                    }
+                    if (heldChordButtons.contains(KeyEvent.KEYCODE_BUTTON_B)) {
+                        releaseHeldInput()
+                        handleBackNavigation()
+                        return true
+                    }
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                heldChordButtons.remove(event.keyCode)
+            }
+        }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         val sources = event.device?.sources ?: event.source
         val isController = sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD || sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
         val vk = (if (isController) InputBindings.controllerName(event.keyCode)?.let { bindings.controllerKey(it) }
         else if (InputBindings.keyName(event) != null) bindings.keyboardKey(event) else virtualKeyFor(event.keyCode)) ?: return super.dispatchKeyEvent(event)
 
+<<<<<<< HEAD
+=======
+        // Mapped Screen Mode / Fullscreen key or controller button (giz_piano5 -> VK_F11)
+        if (vk == VK_F11) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                cycleScreenMode()
+            }
+            return true
+        }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         val handle = session
         val webView = findViewById<WebView>(R.id.shell_webview)
         val nativeBrowserContainer = findViewById<View>(R.id.native_browser_container)
@@ -1647,12 +1927,26 @@ class GameActivity : AppCompatActivity() {
         else -> null
     }
 
+<<<<<<< HEAD
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         val joystick = event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
                 event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
         val handle = session
         if (!joystick || handle == 0L || event.action != MotionEvent.ACTION_MOVE) {
             return super.onGenericMotionEvent(event)
+=======
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val joystick = event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
+                event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD
+        val handle = session
+        val webView = findViewById<WebView>(R.id.shell_webview)
+        val nativeBrowserContainer = findViewById<View>(R.id.native_browser_container)
+        val shellActive = (webView != null && webView.visibility == View.VISIBLE) ||
+                (nativeBrowserContainer != null && nativeBrowserContainer.visibility == View.VISIBLE)
+
+        if (!joystick || (handle == 0L && !shellActive) || event.action != MotionEvent.ACTION_MOVE) {
+            return super.dispatchGenericMotionEvent(event)
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
         val desired = linkedMapOf<String, Int>()
         fun axis(name: String, value: Float, negative: String, positive: String) {
@@ -1670,8 +1964,25 @@ class GameActivity : AppCompatActivity() {
         listOf("LeftTrigger2" to MotionEvent.AXIS_LTRIGGER, "RightTrigger2" to MotionEvent.AXIS_RTRIGGER).forEach { (name, axis) ->
             if (event.getAxisValue(axis) > .60f) bindings.controllerKey(name)?.let { desired[name] = it }
         }
+<<<<<<< HEAD
         heldAxisKeys.keys.toList().filter { it !in desired }.forEach { name -> heldAxisKeys.remove(name)?.let { releaseGuestKey(handle, it) } }
         desired.forEach { (name, vk) -> if (heldAxisKeys.putIfAbsent(name, vk) == null) acquireGuestKey(handle, vk) }
+=======
+        heldAxisKeys.keys.toList().filter { it !in desired }.forEach { name ->
+            heldAxisKeys.remove(name)?.let { vk ->
+                if (vk != VK_F11) releaseGuestKey(handle, vk)
+            }
+        }
+        desired.forEach { (name, vk) ->
+            if (heldAxisKeys.putIfAbsent(name, vk) == null) {
+                if (vk == VK_F11) {
+                    cycleScreenMode()
+                } else {
+                    acquireGuestKey(handle, vk)
+                }
+            }
+        }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         return true
     }
 
@@ -1791,6 +2102,7 @@ class GameActivity : AppCompatActivity() {
 
         val btnLayoutToggle = findViewById<View>(R.id.btn_piano5)
         btnLayoutToggle?.setOnClickListener { view ->
+<<<<<<< HEAD
             val controls = gameControls as? GizmondoControls
             if (controls != null) {
                 controls.isLargeLayout = !controls.isLargeLayout
@@ -1808,19 +2120,171 @@ class GameActivity : AppCompatActivity() {
                 val (targetScale, targetTranslationY) = if (controls.isLargeLayout && refView.height > 0 && rootView.height > 0) {
                     val scaleH = rootView.height.toFloat() / refView.height.toFloat()
                     val scaleW = if (refView.width > 0) rootView.width.toFloat() / refView.width.toFloat() else scaleH
+=======
+            cycleScreenMode()
+            controlHaptic(view)
+        }
+    }
+
+    private fun cycleScreenMode() {
+        val nextMode = (screenMode + 1) % 3
+        applyScreenMode(nextMode, animate = true)
+    }
+
+    private fun effectiveDisplayScale(): Int = when {
+        screenMode != SCREEN_MODE_FULL_SCOPE -> displayScale
+        fullScopeStretch -> DISPLAY_SCALE_FULL_STRETCH
+        else -> DISPLAY_SCALE_FULL_ASPECT
+    }
+
+    private fun applyScreenMode(mode: Int, animate: Boolean) {
+        screenMode = mode
+        if (::glRenderer.isInitialized) {
+            glRenderer.setDisplayScale(effectiveDisplayScale())
+        }
+
+        val controls = gameControls as? GizmondoControls
+        if (controls != null) {
+            controls.isLargeLayout = (mode == SCREEN_MODE_ENLARGED)
+            controls.requestLayout()
+
+            if (mode == SCREEN_MODE_FULL_SCOPE) {
+                controls.clearPressedControls()
+                controls.animate().cancel()
+                if (animate) {
+                    controls.animate()
+                        .alpha(0f)
+                        .setDuration(200)
+                        .withEndAction {
+                            if (screenMode == SCREEN_MODE_FULL_SCOPE) {
+                                controls.visibility = View.GONE
+                            }
+                        }
+                        .start()
+                } else {
+                    controls.alpha = 0f
+                    controls.visibility = View.GONE
+                }
+                revealFullscreenHudTemporarily()
+            } else {
+                hideFullscreenHud()
+                controls.animate().cancel()
+                controls.visibility = View.VISIBLE
+                if (animate) {
+                    controls.animate()
+                        .alpha(controlsOpacity)
+                        .setDuration(200)
+                        .start()
+                } else {
+                    controls.alpha = controlsOpacity
+                }
+            }
+        }
+
+        val gameArea = findViewById<View>(R.id.game_area) ?: return
+        val rootView = findViewById<View>(R.id.game_root)
+
+        // Expand game_area margins to 0 in Full Scope so GLSurfaceView & WebView fill the full panel resolution
+        var marginsChanged = false
+        (gameArea.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            val targetMargins = if (mode == SCREEN_MODE_FULL_SCOPE) {
+                intArrayOf(0, 0, 0, 0)
+            } else {
+                standardAreaMargins ?: intArrayOf(lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin)
+            }
+            if (lp.leftMargin != targetMargins[0] ||
+                lp.topMargin != targetMargins[1] ||
+                lp.rightMargin != targetMargins[2] ||
+                lp.bottomMargin != targetMargins[3]
+            ) {
+                marginsChanged = true
+                lp.setMargins(targetMargins[0], targetMargins[1], targetMargins[2], targetMargins[3])
+                gameArea.layoutParams = lp
+
+                // Pre-size shell_webview synchronously to the target area to eliminate any 1-frame crop flash
+                if (rootView != null && rootView.width > 0 && rootView.height > 0) {
+                    val estW = (rootView.width - targetMargins[0] - targetMargins[2]).coerceAtLeast(1)
+                    val estH = (rootView.height - targetMargins[1] - targetMargins[3]).coerceAtLeast(1)
+                    updateShellWebViewBounds(estW, estH)
+                }
+            }
+        }
+
+        if (marginsChanged) {
+            // Reset transforms cleanly when entering/leaving Full Scope; OnLayoutChangeListener finalizes exact bounds
+            applyScreenTransforms(animate = false)
+        } else {
+            gameArea.post {
+                syncShellWebViewToGameViewport()
+                applyScreenTransforms(animate = animate && mode != SCREEN_MODE_FULL_SCOPE)
+            }
+        }
+
+        if (animate) {
+            val label = when (mode) {
+                SCREEN_MODE_ENLARGED -> "Screen: Enlarged"
+                SCREEN_MODE_FULL_SCOPE -> "Screen: Full Scope (Select+Start: Resize | Select+B: Back)"
+                else -> "Screen: Standard"
+            }
+            showModeToast(label)
+        }
+    }
+
+    private fun applyScreenTransforms(animate: Boolean) {
+        val rootView = findViewById<View>(R.id.game_root) ?: return
+        val gameArea = findViewById<View>(R.id.game_area) ?: return
+        val shellWebView = findViewById<View>(R.id.shell_webview)
+        val nativeBrowserContainer = findViewById<View>(R.id.native_browser_container)
+        val cameraPreview = findViewById<android.view.TextureView>(R.id.camera_preview)
+
+        val overlayViews = listOfNotNull(shellWebView, nativeBrowserContainer, cameraPreview)
+        val allScreenViews = listOfNotNull(surface, shellWebView, nativeBrowserContainer, cameraPreview)
+        allScreenViews.forEach { (it.parent as? ViewGroup)?.clipChildren = false }
+
+        val duration = if (animate) 300L else 0L
+
+        fun applyTo(target: View, sx: Float, sy: Float, ty: Float) {
+            target.animate().cancel()
+            if (duration > 0L) {
+                target.animate()
+                    .scaleX(sx)
+                    .scaleY(sy)
+                    .translationY(ty)
+                    .setDuration(duration)
+                    .start()
+            } else {
+                target.scaleX = sx
+                target.scaleY = sy
+                target.translationY = ty
+            }
+        }
+
+        when (screenMode) {
+            SCREEN_MODE_ENLARGED -> {
+                val (scale, offsetY) = if (gameArea.height > 0 && rootView.height > 0) {
+                    val scaleH = rootView.height.toFloat() / gameArea.height.toFloat()
+                    val scaleW = if (gameArea.width > 0) rootView.width.toFloat() / gameArea.width.toFloat() else scaleH
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                     val bestScale = minOf(scaleH, scaleW)
 
                     val rootLoc = IntArray(2)
                     val refLoc = IntArray(2)
                     rootView.getLocationInWindow(rootLoc)
+<<<<<<< HEAD
                     refView.getLocationInWindow(refLoc)
 
                     val rootCenterY = rootLoc[1] + rootView.height / 2f
                     val refNaturalCenterY = (refLoc[1] - refView.translationY) + refView.height / 2f
+=======
+                    gameArea.getLocationInWindow(refLoc)
+                    val rootCenterY = rootLoc[1] + rootView.height / 2f
+                    val refNaturalCenterY = (refLoc[1] - gameArea.translationY) + gameArea.height / 2f
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                     bestScale to (rootCenterY - refNaturalCenterY)
                 } else {
                     1.0f to 0f
                 }
+<<<<<<< HEAD
 
                 screenViews.forEach { target ->
                     target.animate()
@@ -1833,6 +2297,58 @@ class GameActivity : AppCompatActivity() {
 
                 controlHaptic(view)
             }
+=======
+                allScreenViews.forEach { applyTo(it, scale, scale, offsetY) }
+            }
+            SCREEN_MODE_FULL_SCOPE -> {
+                // GLSurfaceView renders directly at full aspect-fit or stretched resolution via glViewport
+                applyTo(surface, 1.0f, 1.0f, 0f)
+                val availW = gameArea.width.toFloat().coerceAtLeast(1f)
+                val availH = gameArea.height.toFloat().coerceAtLeast(1f)
+                val (ox, oy) = if (fullScopeStretch) {
+                    val rect = displayRect(availW.toInt(), availH.toInt(), 320, 240, DISPLAY_SCALE_FULL_ASPECT)
+                    (availW / rect.width.coerceAtLeast(1)) to (availH / rect.height.coerceAtLeast(1))
+                } else {
+                    1.0f to 1.0f
+                }
+                overlayViews.forEach { applyTo(it, ox, oy, 0f) }
+            }
+            else -> {
+                allScreenViews.forEach { applyTo(it, 1.0f, 1.0f, 0f) }
+            }
+        }
+
+        if (::surface.isInitialized && surface.visibility == View.VISIBLE) {
+            surface.requestRender()
+        }
+    }
+
+    private fun revealFullscreenHudTemporarily() {
+        if (!::fullscreenHudPill.isInitialized || screenMode != SCREEN_MODE_FULL_SCOPE) return
+        mainHandler.removeCallbacks(hideHudRunnable)
+        fullscreenHudPill.animate().cancel()
+        if (fullscreenHudPill.visibility != View.VISIBLE) {
+            fullscreenHudPill.alpha = 0f
+            fullscreenHudPill.visibility = View.VISIBLE
+        }
+        fullscreenHudPill.animate()
+            .alpha(0.92f)
+            .setDuration(180)
+            .start()
+        mainHandler.postDelayed(hideHudRunnable, HUD_AUTO_HIDE_MS)
+    }
+
+    private fun hideFullscreenHud() {
+        if (!::fullscreenHudPill.isInitialized) return
+        mainHandler.removeCallbacks(hideHudRunnable)
+        fullscreenHudPill.animate().cancel()
+        if (fullscreenHudPill.visibility == View.VISIBLE) {
+            fullscreenHudPill.animate()
+                .alpha(0f)
+                .setDuration(180)
+                .withEndAction { fullscreenHudPill.visibility = View.GONE }
+                .start()
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
     }
 
@@ -1881,7 +2397,11 @@ class GameActivity : AppCompatActivity() {
     }
 
     private fun mapTouchToGame(v: View, event: MotionEvent, frame: FrameSnapshot): Pair<Int, Int>? {
+<<<<<<< HEAD
         return displayPointToGuest(event.x, event.y, v.width, v.height, frame.width, frame.height, rotationDegrees, displayScale)
+=======
+        return displayPointToGuest(event.x, event.y, v.width, v.height, frame.width, frame.height, rotationDegrees, effectiveDisplayScale())
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     }
 
     data class FrameSnapshot(val width: Int, val height: Int, val rgba: ByteArray, val rgbaOffset: Int)
@@ -1890,6 +2410,14 @@ class GameActivity : AppCompatActivity() {
         const val EXTRA_GAME_ID = "com.pockethle.app.EXTRA_GAME_ID"
         const val EXTRA_GAME_NAME = "com.pockethle.app.EXTRA_GAME_NAME"
 
+<<<<<<< HEAD
+=======
+        private const val SCREEN_MODE_STANDARD = 0
+        private const val SCREEN_MODE_ENLARGED = 1
+        private const val SCREEN_MODE_FULL_SCOPE = 2
+        private const val HUD_AUTO_HIDE_MS = 3500L
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         private const val VK_UP = 0x26
         private const val VK_DOWN = 0x28
         private const val VK_LEFT = 0x25
@@ -1906,4 +2434,8 @@ class GameActivity : AppCompatActivity() {
         private const val VK_F11 = 0x7A
         private const val POLL_INTERVAL_MS = 16L
     }
+<<<<<<< HEAD
 }
+=======
+}
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)

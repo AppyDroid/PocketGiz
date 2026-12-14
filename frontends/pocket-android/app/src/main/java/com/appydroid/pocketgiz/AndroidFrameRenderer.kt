@@ -15,8 +15,14 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /** Desktop shaders, including reference three-pass SMAA; filtering never alters guest geometry. */
+<<<<<<< HEAD
 internal class AndroidFrameRenderer(context: Context, private val filter: String, private val scale: Int) : GLSurfaceView.Renderer {
     private val app = context.applicationContext
+=======
+internal class AndroidFrameRenderer(context: Context, private val filter: String, initialScale: Int) : GLSurfaceView.Renderer {
+    private val app = context.applicationContext
+    @Volatile private var scale = initialScale
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     @Volatile private var pending: GameActivity.FrameSnapshot? = null
     @Volatile private var turn = 0
     @Volatile private var capture = false
@@ -33,6 +39,10 @@ internal class AndroidFrameRenderer(context: Context, private val filter: String
     private var failed = false
     fun submit(frame: GameActivity.FrameSnapshot) { pending = frame }
     fun setRotationDegrees(degrees: Int) { turn = ((degrees % 360)+360)%360 }
+<<<<<<< HEAD
+=======
+    fun setDisplayScale(newScale: Int) { scale = newScale }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     fun requestScreenshot() { capture = true }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {

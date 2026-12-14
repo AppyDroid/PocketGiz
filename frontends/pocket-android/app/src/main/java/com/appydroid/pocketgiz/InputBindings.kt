@@ -21,7 +21,11 @@ internal class InputBindings(config: LauncherConfig) {
         val buttons=linkedMapOf(
             "dpad_up" to ("D-pad ↑" to 0x26),"dpad_down" to ("D-pad ↓" to 0x28),"dpad_left" to ("D-pad ←" to 0x25),"dpad_right" to ("D-pad →" to 0x27),
             "action" to ("Play ▶" to 0x0d),"button_a" to ("Stop ■" to 0x11),"button_b" to ("Forward ▶▶" to 0x20),"button_c" to ("Rewind ◀◀" to 0x10),
+<<<<<<< HEAD
             "soft1" to ("L" to 0x09),"soft2" to ("R" to 0x1b),"giz_piano1" to ("Home" to 0x70),"giz_piano2" to ("Volume" to 0x71),"giz_piano3" to ("Brightness" to 0x72),"giz_piano4" to ("Geofence" to 0x73),"giz_piano5" to ("Power" to 0x7a),"turbo" to ("Turbo" to 0x72)
+=======
+            "soft1" to ("L" to 0x09),"soft2" to ("R" to 0x1b),"giz_piano1" to ("Home" to 0x70),"giz_piano2" to ("Volume" to 0x71),"giz_piano3" to ("Brightness" to 0x72),"giz_piano4" to ("Geofence" to 0x73),"giz_piano5" to ("Screen Mode / Fullscreen" to 0x7a),"turbo" to ("Turbo" to 0x72)
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         )
         val controls=listOf("South","East","North","West","Start","Back","Guide","LeftTrigger","RightTrigger","LeftTrigger2","RightTrigger2","LeftStick","RightStick","DPadUp","DPadDown","DPadLeft","DPadRight","LeftStickUp","LeftStickDown","LeftStickLeft","LeftStickRight","RightStickUp","RightStickDown","RightStickLeft","RightStickRight")
         fun defaultController()=JSONObject().apply {

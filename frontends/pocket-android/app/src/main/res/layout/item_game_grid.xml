@@ -6,6 +6,10 @@
     android:layout_height="wrap_content"
     android:layout_margin="6dp"
     android:clickable="true"
+<<<<<<< HEAD
+=======
+    android:descendantFocusability="blocksDescendants"
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     android:focusable="true"
     app:cardBackgroundColor="#1E2533"
     app:cardCornerRadius="16dp"
@@ -60,6 +64,11 @@
                 android:layout_margin="8dp"
                 android:background="@drawable/bg_card_cog"
                 android:contentDescription="@string/action_more"
+<<<<<<< HEAD
+=======
+                android:focusable="false"
+                android:focusableInTouchMode="false"
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 android:padding="7dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_settings"

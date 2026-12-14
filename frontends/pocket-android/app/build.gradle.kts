@@ -11,8 +11,13 @@ android {
         applicationId = "com.appydroid.pocketgiz"
         minSdk = 28
         targetSdk = 36
+<<<<<<< HEAD
         versionCode = 31
         versionName = "4.0"
+=======
+        versionCode = 32
+        versionName = "4.1"
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

@@ -89,7 +89,11 @@ class SettingsActivity : AppCompatActivity() {
             }
 
             toggle("gprs_enabled", "GPRS/data", current.gprsEnabled) { current = current.copy(gprsEnabled = it) }
+<<<<<<< HEAD
            // toggle("gps_fixed_enabled", "Fixed GPS position", current.gpsFixedEnabled) { current = current.copy(gpsFixedEnabled = it) }
+=======
+            // toggle("gps_fixed_enabled", "Fixed GPS position", current.gpsFixedEnabled) { current = current.copy(gpsFixedEnabled = it) }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
             giz.addPreference(ListPreference(requireContext()).apply {
                 key = "dpad_deadzone"
@@ -98,7 +102,11 @@ class SettingsActivity : AppCompatActivity() {
                 entries = arrayOf("Small", "Medium", "Large")
                 entryValues = arrayOf("small", "medium", "large")
 
+<<<<<<< HEAD
 // Read the global string value (defaulting to "small" if missing or unparseable)
+=======
+                // Read the global string value (defaulting to "small" if missing or unparseable)
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 value = runCatching { JSONObject(current.originalJson).optString("dpad_deadzone", "small") }.getOrDefault("large")
 
                 summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
@@ -111,8 +119,11 @@ class SettingsActivity : AppCompatActivity() {
                 }
             })
 
+<<<<<<< HEAD
 
 
+=======
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             // Only ONE declaration of 'display' here:
             val display = findPreference<androidx.preference.PreferenceScreen>("display_options")!!
             display.addPreference(ListPreference(requireContext()).apply {
@@ -145,6 +156,37 @@ class SettingsActivity : AppCompatActivity() {
                 }
             })
 
+<<<<<<< HEAD
+=======
+            val handheldPrefs = requireContext().getSharedPreferences("PocketGizPrefs", android.content.Context.MODE_PRIVATE)
+
+            display.addPreference(ListPreference(requireContext()).apply {
+                key = "default_screen_mode"
+                title = "Default screen mode"
+                isPersistent = false
+                entries = arrayOf("Standard (with controls)", "Enlarged (split toolbar)", "Full Scope (handheld fullscreen)")
+                entryValues = arrayOf("0", "1", "2")
+                value = handheldPrefs.getInt("default_screen_mode", 0).toString()
+                summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
+                setOnPreferenceChangeListener { _, v ->
+                    handheldPrefs.edit().putInt("default_screen_mode", v.toString().toInt()).apply()
+                    true
+                }
+            })
+
+            display.addPreference(SwitchPreferenceCompat(requireContext()).apply {
+                key = "full_scope_stretch"
+                title = "Stretch Full Scope to widescreen"
+                summary = "Off = crisp 4:3 fit (fills 4:3 handhelds edge-to-edge). On = stretch across 16:9/20:9 panels."
+                isPersistent = false
+                isChecked = handheldPrefs.getBoolean("full_scope_stretch", false)
+                setOnPreferenceChangeListener { _, value ->
+                    handheldPrefs.edit().putBoolean("full_scope_stretch", value as Boolean).apply()
+                    true
+                }
+            })
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             giz.addPreference(SwitchPreferenceCompat(requireContext()).apply {
                 key = "bluetooth_enabled"
                 title = "Bluetooth hardware (Classic / RFCOMM)"
@@ -184,8 +226,11 @@ class SettingsActivity : AppCompatActivity() {
                 }
             })
 
+<<<<<<< HEAD
 
 
+=======
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             val input = preferenceManager.createPreferenceScreen(requireContext()).apply {
                 key = "input_options"
                 title = "Keyboard and controllers"
@@ -399,4 +444,8 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
     }
+<<<<<<< HEAD
 }
+=======
+}
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)

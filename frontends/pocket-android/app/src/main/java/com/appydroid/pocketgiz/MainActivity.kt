@@ -3,9 +3,19 @@ package com.appydroid.pocketgiz
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+<<<<<<< HEAD
 import android.provider.OpenableColumns
 import android.view.Menu
 import android.view.MenuItem
+=======
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
+import android.view.MotionEvent
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 import android.view.View
 import android.widget.ScrollView
 import android.widget.TextView
@@ -31,19 +41,34 @@ import org.json.JSONObject
  * Library screen — heavily inspired by
  * [j2me-loader](https://github.com/nikita36078/j2me-loader): a
  * RecyclerView of game cards, a "+" floating action button to import a
+<<<<<<< HEAD
  * new `.CAB`, and per-card overflow menu (Run / Settings / Remove).
+=======
+ * new `.CAB`, per-card overflow menu (Run / Settings / Remove), and
+ * full D-pad/analog-stick navigation for Android gaming handhelds.
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var adapter: GameAdapter
     private lateinit var recycler: RecyclerView
     private lateinit var emptyState: TextView
+<<<<<<< HEAD
+=======
+    private lateinit var fabImport: FloatingActionButton
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     private lateinit var rootDir: String
 
     private var isServerRunning = false
     private var serverSocket: java.net.ServerSocket? = null
     private var hidingForShellBoot = false
 
+<<<<<<< HEAD
+=======
+    private var lastStickNavDir = 0
+    private var lastStickNavTime = 0L
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     private val prefs by lazy { getSharedPreferences("PocketGizPrefs", android.content.Context.MODE_PRIVATE) }
 
     private val importGame = registerForActivityResult(
@@ -95,17 +120,29 @@ class MainActivity : AppCompatActivity() {
         rootDir = LibraryPaths.root(this)
         emptyState = findViewById(R.id.empty_state)
         recycler = findViewById(R.id.recycler)
+<<<<<<< HEAD
 
         val fab = findViewById<FloatingActionButton>(R.id.fab_import)
+=======
+        fabImport = findViewById(R.id.fab_import)
+
+        val baseRecyclerBottomPadding = recycler.paddingBottom
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { _, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             recycler.setPadding(
                 recycler.paddingLeft,
                 recycler.paddingTop,
                 recycler.paddingRight,
+<<<<<<< HEAD
                 recycler.paddingBottom + systemBars.bottom
             )
             fab.updateLayoutParams<androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams> {
+=======
+                baseRecyclerBottomPadding + systemBars.bottom
+            )
+            fabImport.updateLayoutParams<androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams> {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 bottomMargin = systemBars.bottom + 16
                 rightMargin = systemBars.right + 16
             }
@@ -134,7 +171,11 @@ class MainActivity : AppCompatActivity() {
         val tabs = findViewById<com.google.android.material.tabs.TabLayout>(R.id.platform_tabs)
         tabs.addTab(tabs.newTab().setText("Gizmondo Games Library"), true)
 
+<<<<<<< HEAD
         fab.setOnClickListener {
+=======
+        fabImport.setOnClickListener {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             importGame.launch(arrayOf("application/vnd.ms-cab-compressed", "application/x-rar-compressed", "application/zip", "application/octet-stream", "*/*"))
         }
     }
@@ -156,6 +197,101 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+<<<<<<< HEAD
+=======
+    private fun ensureLibraryCardFocused(): Boolean {
+        if (!::recycler.isInitialized || adapter.itemCount == 0 || recycler.visibility != View.VISIBLE) return false
+        val focused = currentFocus
+        if (focused != null && recycler.findContainingItemView(focused) != null) return true
+        val firstHolder = recycler.findViewHolderForAdapterPosition(0)
+        if (firstHolder != null) {
+            firstHolder.itemView.requestFocus()
+            return true
+        }
+        recycler.scrollToPosition(0)
+        recycler.post {
+            recycler.findViewHolderForAdapterPosition(0)?.itemView?.requestFocus()
+        }
+        return true
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BUTTON_START -> {
+                    startActivity(Intent(this, SettingsActivity::class.java))
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                    fabImport.performClick()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    val focused = currentFocus
+                    if (focused == null || recycler.findContainingItemView(focused) == null) {
+                        if (ensureLibraryCardFocused()) return true
+                    }
+                }
+                KeyEvent.KEYCODE_BUTTON_A -> {
+                    val focused = currentFocus
+                    if (focused != null && recycler.findContainingItemView(focused) != null) {
+                        focused.performClick()
+                        return true
+                    }
+                    if (ensureLibraryCardFocused()) return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        val isJoystick = (event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK) ||
+                (event.source and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD)
+        if (isJoystick && event.action == MotionEvent.ACTION_MOVE) {
+            val axisX = listOf(
+                event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                event.getAxisValue(MotionEvent.AXIS_X)
+            ).maxByOrNull { kotlin.math.abs(it) } ?: 0f
+            val axisY = listOf(
+                event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+                event.getAxisValue(MotionEvent.AXIS_Y)
+            ).maxByOrNull { kotlin.math.abs(it) } ?: 0f
+
+            val dirKey = when {
+                kotlin.math.abs(axisX) >= kotlin.math.abs(axisY) && axisX <= -0.55f -> KeyEvent.KEYCODE_DPAD_LEFT
+                kotlin.math.abs(axisX) >= kotlin.math.abs(axisY) && axisX >= 0.55f -> KeyEvent.KEYCODE_DPAD_RIGHT
+                axisY <= -0.55f -> KeyEvent.KEYCODE_DPAD_UP
+                axisY >= 0.55f -> KeyEvent.KEYCODE_DPAD_DOWN
+                else -> 0
+            }
+
+            if (dirKey == 0) {
+                lastStickNavDir = 0
+                return true
+            }
+
+            val now = SystemClock.uptimeMillis()
+            if (dirKey != lastStickNavDir || now - lastStickNavTime >= 180L) {
+                lastStickNavDir = dirKey
+                lastStickNavTime = now
+                val focused = currentFocus
+                if (focused == null || recycler.findContainingItemView(focused) == null) {
+                    ensureLibraryCardFocused()
+                } else {
+                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, dirKey, 0))
+                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, dirKey, 0))
+                }
+            }
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.main_menu, menu)
 
@@ -330,6 +466,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             recycler.visibility = View.VISIBLE
             emptyState.visibility = View.GONE
+<<<<<<< HEAD
+=======
+            if (!recycler.isInTouchMode) {
+                recycler.post { ensureLibraryCardFocused() }
+            }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
     }
 
@@ -771,4 +913,8 @@ class MainActivity : AppCompatActivity() {
 object RemoteConsole {
     var activeWindow: android.view.Window? = null
     var activeSurface: android.view.SurfaceView? = null // Add this!
+<<<<<<< HEAD
 }
+=======
+}
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)

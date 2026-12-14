@@ -102,9 +102,26 @@ async function showShellPopupNotice(screen, title, message, onClose) {
 }
 
 const gifFrameCache = new Map(); // url -> Array<{ canvas, delay }>
+<<<<<<< HEAD
 let activeAnimToken = 0;
 let activeAnimTimer = null;
 
+=======
+const gifDecodePromises = new Map(); // url -> Promise<Array<{ canvas, delay }>>
+const chromaKeyCache = new Map(); // imagePath -> Promise<string>
+const warmedImages = new Map(); // dataUrl -> HTMLImageElement
+let preloadedThemeState = null; // { themeFile, xmlDoc }
+let activeAnimToken = 0;
+let activeAnimTimer = null;
+
+function warmDecodedImage(dataUrl) {
+    if (!dataUrl || warmedImages.has(dataUrl)) return;
+    const pre = new Image();
+    pre.src = dataUrl;
+    warmedImages.set(dataUrl, pre);
+}
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 function stopIconAnimation() {
     activeAnimToken++;
     if (activeAnimTimer) {
@@ -134,6 +151,7 @@ function loadArrayBuffer(url) {
 
 async function decodeChromaGif(url, fallbackDelayMs = 35) {
     if (gifFrameCache.has(url)) return gifFrameCache.get(url);
+<<<<<<< HEAD
 
     const data = await loadArrayBuffer(url);
     const decoder = new ImageDecoder({ data, type: 'image/gif' });
@@ -170,23 +188,138 @@ async function decodeChromaGif(url, fallbackDelayMs = 35) {
 }
 
 async function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs, onComplete) {
+=======
+    if (gifDecodePromises.has(url)) return gifDecodePromises.get(url);
+
+    const decodePromise = (async () => {
+        const data = await loadArrayBuffer(url);
+        const decoder = new ImageDecoder({ data, type: 'image/gif' });
+        await decoder.tracks.ready;
+        const frameCount = decoder.tracks.selectedTrack.frameCount;
+        const frames = [];
+
+        for (let i = 0; i < frameCount; i++) {
+            const { image } = await decoder.decode({ frameIndex: i });
+            const c = document.createElement('canvas');
+            c.width = image.displayWidth;
+            c.height = image.displayHeight;
+            const ctx = c.getContext('2d', { willReadFrequently: true });
+            ctx.drawImage(image, 0, 0);
+
+            // Strip #ff00ff magenta chroma-key
+            const imgData = ctx.getImageData(0, 0, c.width, c.height);
+            const d = imgData.data;
+            for (let p = 0; p < d.length; p += 4) {
+                if (d[p] > 240 && d[p + 1] < 15 && d[p + 2] > 240) {
+                    d[p + 3] = 0;
+                }
+            }
+            ctx.putImageData(imgData, 0, 0);
+
+            const delay = image.duration ? Math.max(16, Math.round(image.duration / 1000)) : fallbackDelayMs;
+            image.close();
+            frames.push({ canvas: c, delay });
+        }
+
+        decoder.close();
+        gifFrameCache.set(url, frames);
+        return frames;
+    })();
+
+    gifDecodePromises.set(url, decodePromise);
+    try {
+        return await decodePromise;
+    } finally {
+        gifDecodePromises.delete(url);
+    }
+}
+
+function preloadMenuIconAnimations(menuNode) {
+    if (!menuNode) return Promise.resolve();
+
+    const gifJobs = [];
+    const seenGifs = new Set();
+    const staticIcons = new Set();
+
+    const nodes = Array.from(menuNode.children);
+    for (const node of nodes) {
+        if (node.getAttribute('hd') === 'y') continue;
+        const delay = parseInt(node.getAttribute('d') || '35', 10);
+        const al2 = sanitizePath(node.getAttribute('al2'));
+        const ar2 = sanitizePath(node.getAttribute('ar2'));
+        const fi2 = sanitizePath(node.getAttribute('fi2'));
+
+        if (al2 && !seenGifs.has(al2) && !gifFrameCache.has(al2)) {
+            seenGifs.add(al2);
+            gifJobs.push({ url: al2, delay });
+        }
+        if (ar2 && !seenGifs.has(ar2) && !gifFrameCache.has(ar2)) {
+            seenGifs.add(ar2);
+            gifJobs.push({ url: ar2, delay });
+        }
+        if (fi2) staticIcons.add(fi2);
+    }
+
+    const staticPromise = Promise.all(
+        Array.from(staticIcons).map((url) => applyChromaKey(url).catch(() => null))
+    );
+
+    if (typeof ImageDecoder === 'undefined' || gifJobs.length === 0) {
+        return staticPromise;
+    }
+
+    let cursor = 0;
+    const workerCount = Math.min(2, gifJobs.length);
+    const workers = [];
+    for (let w = 0; w < workerCount; w++) {
+        workers.push((async () => {
+            while (cursor < gifJobs.length) {
+                const job = gifJobs[cursor++];
+                try {
+                    await decodeChromaGif(job.url, job.delay);
+                } catch (e) {
+                    console.warn('Preload GIF skipped:', job.url, e);
+                }
+                await new Promise((r) => setTimeout(r, 0));
+            }
+        })());
+    }
+
+    return Promise.all([staticPromise, ...workers]);
+}
+
+function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs, onComplete, preloadStatic) {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     stopIconAnimation();
     const token = ++activeAnimToken;
 
     if (!animUrl) {
+<<<<<<< HEAD
+=======
+        bigIconImg.style.visibility = 'visible';
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         if (onComplete) onComplete();
         return;
     }
 
     if (typeof ImageDecoder === 'undefined') {
         console.warn('ImageDecoder not supported in this WebView');
+<<<<<<< HEAD
+=======
+        bigIconImg.style.visibility = 'visible';
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         if (onComplete) onComplete();
         return;
     }
 
+<<<<<<< HEAD
     try {
         const frames = await decodeChromaGif(animUrl, fallbackDelayMs);
         if (token !== activeAnimToken || !frames.length) return;
+=======
+    function runFrames(frames) {
+        if (token !== activeAnimToken || !frames || !frames.length) return;
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
         let animCanvas = document.getElementById('big-icon-anim-canvas');
         if (!animCanvas) {
@@ -197,16 +330,31 @@ async function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs,
             bigIconImg.parentNode.appendChild(animCanvas);
         }
 
+<<<<<<< HEAD
         animCanvas.width = frames[0].canvas.width;
         animCanvas.height = frames[0].canvas.height;
         animCanvas.style.left = bigIconImg.style.left;
         animCanvas.style.top = bigIconImg.style.top;
         animCanvas.style.width = bigIconImg.style.width || `${frames[0].canvas.width}px`;
         animCanvas.style.height = bigIconImg.style.height || `${frames[0].canvas.height}px`;
+=======
+        const fw = frames[0].canvas.width;
+        const fh = frames[0].canvas.height;
+        if (animCanvas.width !== fw) animCanvas.width = fw;
+        if (animCanvas.height !== fh) animCanvas.height = fh;
+        animCanvas.style.left = bigIconImg.style.left;
+        animCanvas.style.top = bigIconImg.style.top;
+        animCanvas.style.width = bigIconImg.style.width || `${fw}px`;
+        animCanvas.style.height = bigIconImg.style.height || `${fh}px`;
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         animCanvas.style.zIndex = bigIconImg.style.zIndex || '5';
 
         const ctx = animCanvas.getContext('2d');
         bigIconImg.style.visibility = 'hidden';
+<<<<<<< HEAD
+=======
+        if (typeof preloadStatic === 'function') preloadStatic();
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         animCanvas.style.display = 'block';
 
         let idx = reverse ? frames.length - 1 : 0;
@@ -215,9 +363,15 @@ async function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs,
         function nextFrame() {
             if (token !== activeAnimToken) return;
             if (idx < 0 || idx >= frames.length) {
+<<<<<<< HEAD
                 animCanvas.style.display = 'none';
                 bigIconImg.style.visibility = 'visible';
                 if (onComplete) onComplete();
+=======
+                if (onComplete) onComplete();
+                bigIconImg.style.visibility = 'visible';
+                animCanvas.style.display = 'none';
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 return;
             }
             ctx.clearRect(0, 0, animCanvas.width, animCanvas.height);
@@ -228,6 +382,7 @@ async function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs,
         }
 
         nextFrame();
+<<<<<<< HEAD
     } catch (e) {
         console.warn('Icon transition fallback:', e);
         if (token === activeAnimToken) {
@@ -235,6 +390,36 @@ async function playIconTransition(bigIconImg, animUrl, reverse, fallbackDelayMs,
             if (onComplete) onComplete();
         }
     }
+=======
+    }
+
+    // Fast path: already pre-cached — start frame 0 synchronously with zero microtask flicker
+    const cachedFrames = gifFrameCache.get(animUrl);
+    if (cachedFrames && cachedFrames.length) {
+        runFrames(cachedFrames);
+        return;
+    }
+
+    // Cold path fallback: wait for decode without flashing the destination static icon first
+    bigIconImg.style.visibility = 'hidden';
+    decodeChromaGif(animUrl, fallbackDelayMs)
+        .then((frames) => {
+            if (token !== activeAnimToken) return;
+            if (frames && frames.length) {
+                runFrames(frames);
+            } else {
+                bigIconImg.style.visibility = 'visible';
+                if (onComplete) onComplete();
+            }
+        })
+        .catch((e) => {
+            console.warn('Icon transition fallback:', e);
+            if (token === activeAnimToken) {
+                bigIconImg.style.visibility = 'visible';
+                if (onComplete) onComplete();
+            }
+        });
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 }
 
 async function openBluetoothBeamOverlay(screen, itemName, onClose) {
@@ -764,9 +949,16 @@ function sanitizePath(xmlPath) {
 }
 
 function applyChromaKey(imagePath) {
+<<<<<<< HEAD
     return new Promise((resolve) => {
         if (!imagePath) return resolve(null);
 
+=======
+    if (!imagePath) return Promise.resolve(null);
+    if (chromaKeyCache.has(imagePath)) return chromaKeyCache.get(imagePath);
+
+    const promise = new Promise((resolve) => {
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         const img = new Image();
         img.onload = () => {
             try {
@@ -784,14 +976,32 @@ function applyChromaKey(imagePath) {
                     }
                 }
                 ctx.putImageData(imageData, 0, 0);
+<<<<<<< HEAD
                 resolve(canvas.toDataURL());
+=======
+                const dataUrl = canvas.toDataURL();
+                warmDecodedImage(dataUrl);
+                resolve(dataUrl);
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
             } catch (e) {
                 resolve(imagePath);
             }
         };
+<<<<<<< HEAD
         img.onerror = () => resolve(imagePath);
         img.src = imagePath;
     });
+=======
+        img.onerror = () => {
+            chromaKeyCache.delete(imagePath);
+            resolve(imagePath);
+        };
+        img.src = imagePath;
+    });
+
+    chromaKeyCache.set(imagePath, promise);
+    return promise;
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 }
 
 // --- THEME ASSET EXTRACTORS ---
@@ -1007,12 +1217,42 @@ async function loadHomebrewLibrary() {
     }
 }
 
+<<<<<<< HEAD
+=======
+async function preloadThemeDuringBoot(themeFile = null) {
+    try {
+        const savedTheme = localStorage.getItem('gizmondo_active_theme');
+        const targetTheme = themeFile || savedTheme || 'BlueSteel.xml';
+
+        if (Object.keys(localization).length === 0) {
+            await loadLanguage();
+        }
+
+        const response = await fetch(BASE_PATH + targetTheme);
+        if (!response.ok) return;
+        const xmlText = await response.text();
+        const parser = new DOMParser();
+        const xmlDoc = parser.parseFromString(xmlText, "text/xml");
+        preloadedThemeState = { themeFile: targetTheme, xmlDoc };
+
+        const menus = Array.from(xmlDoc.getElementsByTagName('MN'));
+        const mainMenu = menus.find(mn => mn.getAttribute('ti') === 'main_menu');
+        if (mainMenu) {
+            await preloadMenuIconAnimations(mainMenu);
+        }
+    } catch (e) {
+        console.warn("Boot preload skipped:", e);
+    }
+}
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 async function initGizmondo(themeFile = null, skipToHomebrew = false, skipToLostWeb = false) {
     try {
         const savedTheme = localStorage.getItem('gizmondo_active_theme');
         currentThemeFile = themeFile || savedTheme || 'BlueSteel.xml';
         localStorage.setItem('gizmondo_active_theme', currentThemeFile);
 
+<<<<<<< HEAD
         await loadLanguage();
         await fetchInstalledGames();
 
@@ -1021,11 +1261,36 @@ async function initGizmondo(themeFile = null, skipToHomebrew = false, skipToLost
         const xmlText = await response.text();
         const parser = new DOMParser();
         globalXmlDoc = parser.parseFromString(xmlText, "text/xml");
+=======
+        if (Object.keys(localization).length === 0) {
+            await loadLanguage();
+        }
+        await fetchInstalledGames();
+
+        if (preloadedThemeState && preloadedThemeState.themeFile === currentThemeFile && preloadedThemeState.xmlDoc) {
+            globalXmlDoc = preloadedThemeState.xmlDoc;
+        } else {
+            const response = await fetch(BASE_PATH + currentThemeFile);
+            if (!response.ok) throw new Error(`${currentThemeFile} file not found.`);
+            const xmlText = await response.text();
+            const parser = new DOMParser();
+            globalXmlDoc = parser.parseFromString(xmlText, "text/xml");
+            preloadedThemeState = { themeFile: currentThemeFile, xmlDoc: globalXmlDoc };
+        }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
         menuStack = [];
         const menus = Array.from(globalXmlDoc.getElementsByTagName('MN'));
         const mainMenu = menus.find(mn => mn.getAttribute('ti') === 'main_menu');
 
+<<<<<<< HEAD
+=======
+        if (mainMenu) {
+            // Ensure all main menu transition GIFs are warm in gifFrameCache (covers skin switches & Homebrew return)
+            preloadMenuIconAnimations(mainMenu);
+        }
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         if (skipToHomebrew) {
             renderHomebrewMenu(document.getElementById('gizmondo-screen'));
         } else if (skipToLostWeb) {
@@ -2320,11 +2585,17 @@ if (vfNode) {
                 if (item.yP2 != null) bigIconImg.style.top = `${item.yP2}px`;
 
                 if (menuId === 'main_menu' && direction === 'down' && rawAl2) {
+<<<<<<< HEAD
                     setStaticIcon();
                     playIconTransition(bigIconImg, sanitizePath(rawAl2), false, frameDelay, setStaticIcon);
                 } else if (menuId === 'main_menu' && direction === 'up' && rawAr2) {
                     setStaticIcon();
                     playIconTransition(bigIconImg, sanitizePath(rawAr2), true, frameDelay, setStaticIcon);
+=======
+                    playIconTransition(bigIconImg, sanitizePath(rawAl2), false, frameDelay, setStaticIcon, setStaticIcon);
+                } else if (menuId === 'main_menu' && direction === 'up' && rawAr2) {
+                    playIconTransition(bigIconImg, sanitizePath(rawAr2), true, frameDelay, setStaticIcon, setStaticIcon);
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
                 } else {
                     stopIconAnimation();
                     bigIconImg.style.visibility = 'visible';
@@ -4842,6 +5113,12 @@ function bootSequence() {
 
     screen.appendChild(bootImg);
 
+<<<<<<< HEAD
+=======
+    // Use the 3.5s boot splash window to pre-decode all main menu icon animations
+    preloadThemeDuringBoot();
+
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     setTimeout(() => {
         initGizmondo();
     }, 3500);

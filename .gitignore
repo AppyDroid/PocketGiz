@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Rust
 /target
 **/*.rs.bk
@@ -42,3 +43,26 @@ emulator-trace.json
 # Python venv (helper scripts)
 .venv/
 __pycache__/
+=======
+target/
+build/
+.gradle/
+local.properties
+.idea/
+.vs/
+*.aab
+*.apk
+*.zip
+
+# Build & local artifacts
+target/
+build/
+.gradle/
+local.properties
+.idea/
+.vs/
+*.aab
+*.apk
+*.zip
+*.so
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)

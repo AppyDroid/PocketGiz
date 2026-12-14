@@ -6,6 +6,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.util.LruCache
 import android.view.Gravity
+<<<<<<< HEAD
+=======
+import android.view.KeyEvent
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -15,12 +19,21 @@ import android.widget.ImageView
 import android.widget.PopupMenu
 import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
+<<<<<<< HEAD
+=======
+import com.google.android.material.card.MaterialCardView
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 import java.io.File
 
 /**
  * RecyclerView adapter for the library screen — curved dark-denim game cards
  * with a top-right settings cog, full-bleed sticker support, stock 265x160
+<<<<<<< HEAD
  * game card template with overlaid BMP banners, and a bottom title capsule.
+=======
+ * game card template with overlaid BMP banners, bottom title capsule, and
+ * crisp D-pad/gamepad focus highlights for Android handhelds.
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
  */
 class GameAdapter(
     private val onRun: (GameEntry) -> Unit,
@@ -37,6 +50,14 @@ class GameAdapter(
         private const val BANNER_RIGHT_RATIO = 0.012f   // ~3px inset from right edge
         private const val BANNER_TOP_RATIO = 0.462f     // ~74px from top (just below the chevrons)
         private const val BANNER_BOTTOM_RATIO = 0.015f  // ~2.5px from bottom edge
+<<<<<<< HEAD
+=======
+
+        private val STROKE_NORMAL = Color.parseColor("#354563")
+        private val STROKE_FOCUSED = Color.parseColor("#5AB2FF")
+        private val TITLE_NORMAL = Color.parseColor("#EEF3FA")
+        private val TITLE_FOCUSED = Color.WHITE
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
     }
 
     private var items: List<GameEntry> = emptyList()
@@ -167,6 +188,11 @@ class GameAdapter(
     }
 
     inner class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
+<<<<<<< HEAD
+=======
+        private val card: MaterialCardView? = view as? MaterialCardView
+        private val dp: Float = view.resources.displayMetrics.density
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         private val title: TextView = view.findViewById(R.id.game_title)
         private val moreBtn: ImageButton = view.findViewById(R.id.btn_more)
         private val previewFallback: View = view.findViewById(R.id.preview_fallback)
@@ -184,6 +210,10 @@ class GameAdapter(
         }
 
         private var currentStyle: ArtworkStyle? = null
+<<<<<<< HEAD
+=======
+        private var boundEntry: GameEntry? = null
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
         init {
             val previewIdx = previewContainer.indexOfChild(previewImage).coerceAtLeast(0)
@@ -195,6 +225,59 @@ class GameAdapter(
                     }
                 }
             }
+<<<<<<< HEAD
+=======
+
+            itemView.setOnFocusChangeListener { v, hasFocus ->
+                applyFocusVisuals(hasFocus, animate = true)
+                if (hasFocus) {
+                    v.bringToFront()
+                }
+            }
+
+            itemView.setOnKeyListener { _, keyCode, event ->
+                val entry = boundEntry ?: return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_BUTTON_A,
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER -> {
+                            onRun(entry)
+                            true
+                        }
+                        KeyEvent.KEYCODE_BUTTON_X,
+                        KeyEvent.KEYCODE_BUTTON_Y,
+                        KeyEvent.KEYCODE_MENU -> {
+                            showOverflowMenu(moreBtn, entry)
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+
+        private fun applyFocusVisuals(hasFocus: Boolean, animate: Boolean) {
+            card?.strokeColor = if (hasFocus) STROKE_FOCUSED else STROKE_NORMAL
+            card?.strokeWidth = ((if (hasFocus) 3f else 1.5f) * dp).toInt().coerceAtLeast(1)
+            card?.cardElevation = (if (hasFocus) 10f else 3f) * dp
+            title.setTextColor(if (hasFocus) TITLE_FOCUSED else TITLE_NORMAL)
+
+            val targetScale = if (hasFocus) 1.04f else 1.0f
+            itemView.animate().cancel()
+            if (animate) {
+                itemView.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(120)
+                    .start()
+            } else {
+                itemView.scaleX = targetScale
+                itemView.scaleY = targetScale
+            }
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
         }
 
         private fun applyBannerLayout(containerW: Int, containerH: Int) {
@@ -211,7 +294,13 @@ class GameAdapter(
         }
 
         fun bind(entry: GameEntry) {
+<<<<<<< HEAD
             title.text = entry.displayName
+=======
+            boundEntry = entry
+            title.text = entry.displayName
+            applyFocusVisuals(itemView.hasFocus(), animate = false)
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
 
             val artwork = resolveArtwork(itemView.context, entry)
             val stockCardBmp = getDefaultCardBitmap(itemView.context)
@@ -310,4 +399,8 @@ class GameAdapter(
             popup.show()
         }
     }
+<<<<<<< HEAD
 }
+=======
+}
+>>>>>>> a9d231c (Release v4.1: Universal Android handheld support, Full Scope display, and GTShell runtime pre-caching)
